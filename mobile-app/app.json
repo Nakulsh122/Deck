@@ -20,6 +20,7 @@
         "android.permission.CAMERA",
         "android.permission.INTERNET"
       ],
+      "usesCleartextTraffic": true,
       "predictiveBackGestureEnabled": false,
       "package": "com.nakulsh122steam.mobileapp"
     },
