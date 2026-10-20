@@ -1,0 +1,654 @@
+import React, { useState, useEffect, Component, ErrorInfo, ReactNode } from 'react';
+import {
+  StyleSheet,
+  Text,
+  View,
+  TouchableOpacity,
+  SafeAreaView,
+  Dimensions,
+  TextInput,
+  Platform,
+  ScrollView,
+  StatusBar,
+  ActivityIndicator,
+} from 'react-native';
+import { CameraView, useCameraPermissions } from 'expo-camera';
+
+const { width } = Dimensions.get('window');
+
+interface Shortcut {
+  id: string;
+  keys: string;
+  command: string;
+  folder: string;
+}
+
+interface ErrorBoundaryProps {
+  children: ReactNode;
+}
+
+interface ErrorBoundaryState {
+  hasError: boolean;
+  errorMessage: string;
+}
+
+class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
+  constructor(props: ErrorBoundaryProps) {
+    super(props);
+    this.state = { hasError: false, errorMessage: '' };
+  }
+
+  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    return { hasError: true, errorMessage: error?.message || 'Unknown error' };
+  }
+
+  componentDidCatch(error: Error, errorInfo: ErrorInfo) {
+    console.error('Mobile App Uncaught Error:', error, errorInfo);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <SafeAreaView style={styles.container}>
+          <StatusBar barStyle="light-content" backgroundColor="#092B4F" />
+          <View style={styles.content}>
+            <Text style={styles.title}>FreeDeck</Text>
+            <Text style={[styles.errorText, { marginBottom: 20 }]}>
+              An error occurred: {this.state.errorMessage}
+            </Text>
+            <TouchableOpacity
+              style={styles.primaryButton}
+              onPress={() => this.setState({ hasError: false, errorMessage: '' })}
+            >
+              <Text style={styles.primaryButtonText}>Restart App</Text>
+            </TouchableOpacity>
+          </View>
+        </SafeAreaView>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function MainApp() {
+  const [screen, setScreen] = useState<'login' | 'scanner' | 'controller'>('login');
+  const [permission, requestPermission] = useCameraPermissions();
+  const [scanned, setScanned] = useState(false);
+  const [error, setError] = useState('');
+
+  const [devQrInput, setDevQrInput] = useState('');
+  const [shortcuts, setShortcuts] = useState<Shortcut[]>([]);
+  const [folders, setFolders] = useState<{ name: string; count: number }[]>([]);
+  const [activeFolder, setActiveFolder] = useState<string | null>(null);
+  const [ws, setWs] = useState<WebSocket | null>(null);
+  const [connectedHost, setConnectedHost] = useState('');
+
+  const connectToPc = (ip: string, port: number, secret: string) => {
+    setError('');
+    try {
+      const socket = new WebSocket(`ws://${ip}:${port}`);
+
+      socket.onopen = () => {
+        console.log('Connected to PC. Authenticating...');
+        socket.send(JSON.stringify({ type: 'AUTH', secret }));
+      };
+
+      socket.onmessage = (e) => {
+        try {
+          const cmd = JSON.parse(e.data);
+          if (cmd.type === 'AUTH_SUCCESS') {
+            console.log('Authenticated successfully with PC!');
+            setConnectedHost(`${ip}:${port}`);
+            setScreen('controller');
+            socket.send(JSON.stringify({ type: 'GET_SHORTCUTS' }));
+          } else if (cmd.type === 'SHORTCUTS') {
+            const list: Shortcut[] = cmd.shortcuts || [];
+            setShortcuts(list);
+            const fMap: Record<string, number> = {};
+            list.forEach((s) => {
+              const folderName = s.folder || 'General';
+              fMap[folderName] = (fMap[folderName] || 0) + 1;
+            });
+            setFolders(Object.keys(fMap).map((k) => ({ name: k, count: fMap[k] })));
+          }
+        } catch (err: any) {
+          console.error('Error handling message from PC:', err);
+        }
+      };
+
+      socket.onerror = (e) => {
+        console.error('WebSocket Error:', e);
+        setError('Connection failed. Ensure PC and Phone are on the same Wi-Fi.');
+        setScanned(false);
+      };
+
+      socket.onclose = () => {
+        console.log('Disconnected from PC.');
+        setWs(null);
+      };
+
+      setWs(socket);
+    } catch (e: any) {
+      setError(e.message || 'Failed to initialize WebSocket');
+      setScanned(false);
+    }
+  };
+
+  const processPairingData = (dataString: string) => {
+    try {
+      const trimmed = dataString.trim();
+      const parsed = JSON.parse(trimmed);
+      const { ip, port, secret } = parsed;
+      if (!ip || !port || !secret) {
+        throw new Error('QR payload is missing required network parameters.');
+      }
+      console.log('Scanned payload:', { ip, port });
+      connectToPc(ip, port, secret);
+    } catch (e: any) {
+      setError('Invalid QR code format. Please scan the code from FreeDeck on your PC.');
+      setTimeout(() => setScanned(false), 2500);
+    }
+  };
+
+  const handleBarCodeScanned = ({ data }: { data: string }) => {
+    if (scanned) return;
+    setScanned(true);
+    processPairingData(data);
+  };
+
+  const sendKeyPress = (keys: string, command: string) => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'KEY_PRESS', keys, command }));
+    } else {
+      setError('Not connected to PC');
+    }
+  };
+
+  const renderLogin = () => (
+    <SafeAreaView style={styles.container}>
+      <StatusBar barStyle="light-content" backgroundColor="#092B4F" />
+      <View style={styles.content}>
+        <Text style={styles.title}>FreeDeck</Text>
+        <Text style={styles.subtitle}>Your environment, simplified.</Text>
+
+        <View style={styles.form}>
+          <TouchableOpacity
+            style={styles.primaryButton}
+            onPress={() => {
+              setError('');
+              setScanned(false);
+              setScreen('scanner');
+            }}
+          >
+            <Text style={styles.primaryButtonText}>Pair with PC</Text>
+          </TouchableOpacity>
+        </View>
+
+        {error ? <Text style={styles.errorText}>{error}</Text> : null}
+      </View>
+    </SafeAreaView>
+  );
+
+  const renderScanner = () => {
+    const isWeb = Platform.OS === 'web';
+    const hasCamPerm = permission?.granted;
+
+    return (
+      <SafeAreaView style={styles.container}>
+        <StatusBar barStyle="light-content" backgroundColor="#092B4F" />
+        <View style={styles.header}>
+          <Text style={styles.headerTitle}>Pair Device</Text>
+          <Text style={styles.headerSubtitle}>Scan the secure QR code on your PC screen</Text>
+        </View>
+
+        <View style={styles.scannerContainer}>
+          {isWeb ? (
+            <View style={styles.webFallbackContainer}>
+              <Text style={styles.webFallbackTitle}>WEB PREVIEW MODE</Text>
+              <Text style={styles.webFallbackSubtitle}>
+                Paste the JSON payload generated by the PC FreeDeck app:
+              </Text>
+              <TextInput
+                style={styles.textInput}
+                placeholder='{"ip": "192.168.1.x", "port": 8080, "secret": "..."}'
+                placeholderTextColor="#5A80A6"
+                multiline
+                value={devQrInput}
+                onChangeText={setDevQrInput}
+              />
+              <TouchableOpacity
+                style={[styles.primaryButton, { marginTop: 16 }]}
+                onPress={() => processPairingData(devQrInput)}
+              >
+                <Text style={styles.primaryButtonText}>Simulate Scan</Text>
+              </TouchableOpacity>
+            </View>
+          ) : !permission ? (
+            <View style={styles.centered}>
+              <ActivityIndicator size="large" color="#B4CBE5" />
+              <Text style={styles.loadingText}>Checking camera...</Text>
+            </View>
+          ) : !hasCamPerm ? (
+            <View style={styles.permissionBox}>
+              <Text style={styles.permissionTitle}>Camera Access Required</Text>
+              <Text style={styles.permissionSubtitle}>
+                FreeDeck requires camera access to scan the pairing code from your PC.
+              </Text>
+              <TouchableOpacity style={styles.primaryButton} onPress={requestPermission}>
+                <Text style={styles.primaryButtonText}>Allow Camera Access</Text>
+              </TouchableOpacity>
+            </View>
+          ) : (
+            <View style={StyleSheet.absoluteFillObject}>
+              <CameraView
+                onBarcodeScanned={scanned ? undefined : handleBarCodeScanned}
+                barcodeScannerSettings={{
+                  barcodeTypes: ['qr'],
+                }}
+                style={StyleSheet.absoluteFillObject}
+              />
+              <View style={styles.scannerOverlay}>
+                <View style={styles.scannerFrame} />
+                <Text style={styles.scannerOverlayText}>Point camera at PC screen</Text>
+              </View>
+            </View>
+          )}
+        </View>
+
+        {error ? <Text style={styles.errorText}>{error}</Text> : null}
+
+        <TouchableOpacity
+          style={styles.secondaryButton}
+          onPress={() => {
+            setError('');
+            setScreen('login');
+          }}
+        >
+          <Text style={styles.secondaryButtonText}>Back to Welcome</Text>
+        </TouchableOpacity>
+      </SafeAreaView>
+    );
+  };
+
+  const renderController = () => {
+    const visibleShortcuts = activeFolder
+      ? shortcuts.filter((s) => (s.folder || 'General') === activeFolder)
+      : [];
+
+    return (
+      <SafeAreaView style={styles.container}>
+        <StatusBar barStyle="light-content" backgroundColor="#092B4F" />
+        <View style={styles.header}>
+          <View style={styles.headerRow}>
+            <View>
+              <Text style={styles.headerTitle}>Studio</Text>
+              <Text style={styles.headerSubtitle}>Connected: {connectedHost}</Text>
+            </View>
+            <TouchableOpacity
+              style={styles.disconnectBadge}
+              onPress={() => {
+                if (ws) ws.close();
+                setScreen('scanner');
+              }}
+            >
+              <Text style={styles.disconnectBadgeText}>Disconnect</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+
+        {activeFolder ? (
+          <View style={styles.subHeader}>
+            <TouchableOpacity onPress={() => setActiveFolder(null)} style={styles.backFolderButton}>
+              <Text style={styles.backFolderText}>← Back to Groups</Text>
+            </TouchableOpacity>
+            <Text style={styles.activeFolderName}>{activeFolder}</Text>
+          </View>
+        ) : null}
+
+        <ScrollView contentContainerStyle={styles.grid}>
+          {!activeFolder ? (
+            folders.length === 0 ? (
+              <View style={styles.emptyContainer}>
+                <Text style={styles.emptyText}>No shortcuts found on PC.</Text>
+                <Text style={styles.emptySubtext}>
+                  Add shortcuts in the FreeDeck PC app and they will appear here instantly!
+                </Text>
+              </View>
+            ) : (
+              folders.map((f, idx) => (
+                <TouchableOpacity
+                  key={idx}
+                  style={styles.folderCard}
+                  onPress={() => setActiveFolder(f.name)}
+                >
+                  <Text style={styles.folderIcon}>📁</Text>
+                  <Text style={styles.folderName} numberOfLines={1}>
+                    {f.name}
+                  </Text>
+                  <Text style={styles.folderDesc}>{f.count} shortcuts</Text>
+                </TouchableOpacity>
+              ))
+            )
+          ) : (
+            visibleShortcuts.map((s, idx) => (
+              <TouchableOpacity
+                key={idx}
+                style={styles.shortcutCard}
+                onPress={() => sendKeyPress(s.keys, s.command)}
+              >
+                <Text style={styles.shortcutKeys}>{s.keys}</Text>
+                <Text style={styles.shortcutCommand} numberOfLines={2}>
+                  {s.command}
+                </Text>
+              </TouchableOpacity>
+            ))
+          )}
+        </ScrollView>
+      </SafeAreaView>
+    );
+  };
+
+  if (screen === 'scanner') return renderScanner();
+  if (screen === 'controller') return renderController();
+  return renderLogin();
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <MainApp />
+    </ErrorBoundary>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    flex: 1,
+    backgroundColor: '#092B4F',
+    ...(Platform.OS === 'web'
+      ? {
+          maxWidth: 420,
+          marginHorizontal: 'auto' as any,
+          width: '100%',
+          height: '100vh' as any,
+          boxShadow: '0 0 40px rgba(0,0,0,0.5)',
+        }
+      : {}),
+  },
+  content: {
+    flex: 1,
+    justifyContent: 'center',
+    padding: 32,
+  },
+  title: {
+    fontFamily: Platform.select({ web: '"Arial Black", "Montserrat", sans-serif', default: undefined }),
+    fontSize: 42,
+    fontWeight: '900',
+    color: '#B4CBE5',
+    marginBottom: 8,
+  },
+  subtitle: {
+    fontSize: 16,
+    color: '#88A9CD',
+    marginBottom: 48,
+    letterSpacing: 0.5,
+  },
+  form: {
+    width: '100%',
+    alignItems: 'center',
+  },
+  primaryButton: {
+    backgroundColor: '#B4CBE5',
+    paddingVertical: 16,
+    paddingHorizontal: 32,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: '100%',
+    maxWidth: 320,
+    elevation: 4,
+  },
+  primaryButtonText: {
+    color: '#092B4F',
+    fontSize: 16,
+    fontWeight: '800',
+    fontFamily: Platform.select({ web: '"Arial Black", sans-serif', default: undefined }),
+  },
+  secondaryButton: {
+    padding: 16,
+    alignItems: 'center',
+    marginTop: 8,
+    marginBottom: 16,
+  },
+  secondaryButtonText: {
+    color: '#88A9CD',
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  header: {
+    padding: 24,
+    paddingBottom: 16,
+  },
+  headerRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'flex-start',
+  },
+  headerTitle: {
+    fontFamily: Platform.select({ web: '"Arial Black", "Montserrat", sans-serif', default: undefined }),
+    fontSize: 28,
+    fontWeight: '900',
+    color: '#B4CBE5',
+  },
+  headerSubtitle: {
+    fontSize: 14,
+    color: '#88A9CD',
+    marginTop: 4,
+  },
+  disconnectBadge: {
+    backgroundColor: '#051b34',
+    borderWidth: 1,
+    borderColor: '#14406B',
+    paddingVertical: 6,
+    paddingHorizontal: 12,
+    borderRadius: 6,
+  },
+  disconnectBadgeText: {
+    color: '#ff6b6b',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  subHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 24,
+    marginBottom: 12,
+  },
+  backFolderButton: {
+    marginRight: 16,
+  },
+  backFolderText: {
+    color: '#88A9CD',
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  activeFolderName: {
+    color: '#B4CBE5',
+    fontSize: 16,
+    fontWeight: '800',
+  },
+  scannerContainer: {
+    flex: 1,
+    marginHorizontal: 20,
+    borderRadius: 16,
+    overflow: 'hidden',
+    backgroundColor: '#051b34',
+    borderWidth: 2,
+    borderColor: '#14406B',
+    position: 'relative',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  scannerOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  scannerFrame: {
+    width: 220,
+    height: 220,
+    borderWidth: 3,
+    borderColor: '#B4CBE5',
+    borderRadius: 16,
+    backgroundColor: 'transparent',
+  },
+  scannerOverlayText: {
+    color: '#B4CBE5',
+    marginTop: 18,
+    fontSize: 14,
+    fontWeight: '700',
+    backgroundColor: 'rgba(9, 43, 79, 0.7)',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 6,
+  },
+  webFallbackContainer: {
+    flex: 1,
+    width: '100%',
+    padding: 20,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  webFallbackTitle: {
+    color: '#B4CBE5',
+    fontSize: 18,
+    fontWeight: '900',
+    marginBottom: 8,
+  },
+  webFallbackSubtitle: {
+    color: '#88A9CD',
+    fontSize: 14,
+    textAlign: 'center',
+    marginBottom: 16,
+  },
+  textInput: {
+    width: '100%',
+    height: 90,
+    backgroundColor: '#092B4F',
+    color: '#B4CBE5',
+    padding: 12,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#14406B',
+    fontFamily: Platform.select({ web: 'monospace', default: undefined }),
+    fontSize: 12,
+  },
+  centered: {
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  loadingText: {
+    color: '#B4CBE5',
+    marginTop: 12,
+    fontSize: 14,
+  },
+  permissionBox: {
+    padding: 24,
+    alignItems: 'center',
+  },
+  permissionTitle: {
+    color: '#B4CBE5',
+    fontSize: 18,
+    fontWeight: '800',
+    marginBottom: 8,
+    textAlign: 'center',
+  },
+  permissionSubtitle: {
+    color: '#88A9CD',
+    fontSize: 14,
+    textAlign: 'center',
+    marginBottom: 24,
+    lineHeight: 20,
+  },
+  errorText: {
+    color: '#ff6b6b',
+    textAlign: 'center',
+    marginTop: 12,
+    marginHorizontal: 20,
+    fontWeight: '700',
+  },
+  grid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    padding: 16,
+    justifyContent: 'space-between',
+  },
+  folderCard: {
+    width: '48%',
+    backgroundColor: '#051b34',
+    padding: 18,
+    borderRadius: 12,
+    marginBottom: 16,
+    borderWidth: 1,
+    borderColor: '#14406B',
+    elevation: 2,
+  },
+  folderIcon: {
+    fontSize: 28,
+    marginBottom: 8,
+  },
+  folderName: {
+    fontSize: 16,
+    fontWeight: '800',
+    color: '#B4CBE5',
+    marginBottom: 4,
+  },
+  folderDesc: {
+    fontSize: 12,
+    color: '#5A80A6',
+    fontWeight: '600',
+  },
+  shortcutCard: {
+    width: '48%',
+    backgroundColor: '#051b34',
+    padding: 16,
+    borderRadius: 12,
+    marginBottom: 16,
+    borderWidth: 1,
+    borderColor: '#14406B',
+    elevation: 2,
+  },
+  shortcutKeys: {
+    fontSize: 14,
+    fontWeight: '900',
+    color: '#B4CBE5',
+    marginBottom: 6,
+    backgroundColor: '#092B4F',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 4,
+    alignSelf: 'flex-start',
+  },
+  shortcutCommand: {
+    fontSize: 12,
+    color: '#88A9CD',
+    lineHeight: 16,
+  },
+  emptyContainer: {
+    width: '100%',
+    padding: 32,
+    alignItems: 'center',
+  },
+  emptyText: {
+    color: '#B4CBE5',
+    fontSize: 16,
+    fontWeight: '800',
+    marginBottom: 6,
+  },
+  emptySubtext: {
+    color: '#88A9CD',
+    fontSize: 13,
+    textAlign: 'center',
+    lineHeight: 18,
+  },
+});

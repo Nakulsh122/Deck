@@ -1,4 +1,4 @@
-import { app, BrowserWindow, Tray, Menu, ipcMain } from 'electron';
+import { app, BrowserWindow, Tray, Menu, ipcMain, nativeImage } from 'electron';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer } from 'ws';
@@ -12,6 +12,7 @@ const isDev = process.env.VITE_DEV_SERVER_URL !== undefined;
 let mainWindow: Electron.BrowserWindow | null = null;
 let tray: Electron.Tray | null = null;
 let wss: WebSocketServer | null = null;
+let expectedSecret: string | null = null;
 
 function getLocalIp() {
   const interfaces = os.networkInterfaces();
@@ -29,8 +30,11 @@ function getLocalIp() {
 
 function createWindow() {
   mainWindow = new BrowserWindow({
-    width: 400,
-    height: 500,
+    icon: path.join(__dirname, '../public/tray_icon.jpg'),
+    title: 'Free Deck',
+    autoHideMenuBar: true,
+    width: 1200,
+    height: 900,
     show: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload.mjs'),
@@ -45,13 +49,16 @@ function createWindow() {
     mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
   }
 
+  mainWindow.setMenu(null);
+
   mainWindow.on('ready-to-show', () => {
     mainWindow?.show();
-    mainWindow?.webContents.openDevTools();
     const ip = getLocalIp();
     const port = 8080;
-    // Send raw IP/Port to React UI. The UI will encrypt/upload it to Firestore.
-    mainWindow?.webContents.send('pairing-info', { ip, port });
+    const secret = Math.random().toString(36).substring(2, 15);
+    expectedSecret = secret; // Set the expected secret for WebSocket
+    // Send raw IP/Port/Secret to React UI
+    mainWindow?.webContents.send('pairing-info', { ip, port, secret });
   });
 
   mainWindow.on('close', (event) => {
@@ -63,12 +70,18 @@ function createWindow() {
 }
 
 let expectedSecret: string | null = null;
+let currentShortcuts: any[] = [];
+
 ipcMain.on('set-uid', (event, secret) => {
   expectedSecret = secret;
 });
 
+ipcMain.on('sync-shortcuts', (event, list) => {
+  currentShortcuts = list;
+});
+
 function setupTray() {
-  tray = new Tray(path.join(__dirname, '../public/vite.svg')); 
+  tray = new Tray(path.join(__dirname, '../public/tray_icon.jpg'));
   
   const contextMenu = Menu.buildFromTemplate([
     { label: 'Show App', click: () => mainWindow?.show() },
@@ -109,7 +122,9 @@ function setupWebSocket() {
           return;
         }
         
-        if (cmd.type === 'KEY_PRESS') {
+        if (cmd.type === 'GET_SHORTCUTS') {
+          ws.send(JSON.stringify({ type: 'SHORTCUTS', shortcuts: currentShortcuts }));
+        } else if (cmd.type === 'KEY_PRESS') {
           console.log('Key pressed:', cmd.keys);
         }
       } catch (e) {
