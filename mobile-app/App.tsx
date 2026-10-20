@@ -345,6 +345,11 @@ function MainApp() {
                   barcodeScannerSettings={{
                     barcodeTypes: ['qr'],
                   }}
+                  onCameraReady={() => console.log('Camera hardware preview ready')}
+                  onMountError={(e) => {
+                    console.error('Camera mount error:', e);
+                    setError('Camera failed to start: ' + (e?.message || 'hardware error'));
+                  }}
                   onBarcodeScanned={scanned ? undefined : handleBarCodeScanned}
                 />
                 <View style={styles.scannerOverlay} pointerEvents="none">
@@ -638,16 +643,12 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
     borderWidth: 2,
     borderColor: '#14406B',
-    backgroundColor: '#000000',
     position: 'relative',
-    justifyContent: 'center',
-    alignItems: 'center',
   },
   cameraWrapper: {
     flex: 1,
     width: '100%',
     height: '100%',
-    position: 'relative',
   },
   scannerOverlay: {
     ...StyleSheet.absoluteFillObject,

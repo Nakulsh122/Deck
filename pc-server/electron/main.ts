@@ -14,18 +14,30 @@ let tray: Electron.Tray | null = null;
 let wss: WebSocketServer | null = null;
 let expectedSecret: string | null = null;
 
-function getLocalIp() {
+function getLocalIp(): string {
   const interfaces = os.networkInterfaces();
-  for (const devName in interfaces) {
-    const iface = interfaces[devName];
+  const candidates: { name: string; address: string; score: number }[] = [];
+  const virtualRegex = /(warp|cloudflare|vpn|virtual|vmware|vbox|hyper-v|tap|tun|docker|wsl)/i;
+  const wifiEthRegex = /(wi-fi|wlan|wireless|ethernet|eth|en0|en1)/i;
+
+  for (const name in interfaces) {
+    const iface = interfaces[name];
     if (!iface) continue;
     for (let i = 0; i < iface.length; i++) {
       const alias = iface[i];
-      if (alias.family === 'IPv4' && alias.address !== '127.0.0.1' && !alias.internal)
-        return alias.address;
+      if (alias.family === 'IPv4' && !alias.internal && alias.address !== '127.0.0.1') {
+        let score = 0;
+        if (wifiEthRegex.test(name)) score += 100;
+        if (virtualRegex.test(name)) score -= 100;
+        if (alias.address.startsWith('192.168.') || alias.address.startsWith('10.')) score += 50;
+        candidates.push({ name, address: alias.address, score });
+      }
     }
   }
-  return '127.0.0.1';
+
+  candidates.sort((a, b) => b.score - a.score);
+  console.log('Selected local IP candidate:', candidates[0]);
+  return candidates[0]?.address || '127.0.0.1';
 }
 
 function createWindow() {
@@ -101,8 +113,9 @@ function setupTray() {
 function setupWebSocket() {
   wss = new WebSocketServer({ port: 8080 });
   
-  wss.on('connection', (ws) => {
-    console.log('Client connected. Waiting for authentication...');
+  wss.on('connection', (ws, req) => {
+    const clientIp = req.socket.remoteAddress;
+    console.log(`[WebSocket] Incoming connection from ${clientIp}. Waiting for authentication...`);
     let authenticated = false;
 
     ws.on('message', async (message) => {
@@ -112,23 +125,28 @@ function setupWebSocket() {
         if (!authenticated) {
           if (cmd.type === 'AUTH' && expectedSecret && cmd.secret === expectedSecret) {
             authenticated = true;
-            console.log('Client authenticated securely!');
+            console.log(`[WebSocket] Client ${clientIp} authenticated securely!`);
             ws.send(JSON.stringify({ type: 'AUTH_SUCCESS' }));
           } else {
-            console.log('Client authentication failed. Closing connection.');
+            console.log(`[WebSocket] Client ${clientIp} authentication failed. Closing connection.`);
             ws.close();
           }
           return;
         }
         
         if (cmd.type === 'GET_SHORTCUTS') {
+          console.log(`[WebSocket] Sending ${currentShortcuts.length} shortcuts to client.`);
           ws.send(JSON.stringify({ type: 'SHORTCUTS', shortcuts: currentShortcuts }));
         } else if (cmd.type === 'KEY_PRESS') {
-          console.log('Key pressed:', cmd.keys);
+          console.log('[WebSocket] Key pressed:', cmd.keys, cmd.command);
         }
       } catch (e) {
         console.error('Error parsing command', e);
       }
+    });
+
+    ws.on('close', () => {
+      console.log(`[WebSocket] Client ${clientIp} disconnected.`);
     });
   });
 }
