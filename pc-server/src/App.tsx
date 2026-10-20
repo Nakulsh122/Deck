@@ -3,7 +3,7 @@ import { QRCodeSVG } from 'qrcode.react'
 import { auth, db, googleProvider } from './firebase'
 import { signInWithPopup } from 'firebase/auth'
 import type { User } from 'firebase/auth'
-import { doc, setDoc, getDoc, onSnapshot } from 'firebase/firestore'
+import { doc, setDoc, onSnapshot } from 'firebase/firestore'
 import type { Shortcut } from './utils/parser'
 
 function App() {
@@ -160,6 +160,16 @@ function App() {
                     >
                       Copy Dev Payload
                     </button>
+
+                    {/* Manual Connection Info */}
+                    <div style={{ marginTop: '14px', textAlign: 'center', backgroundColor: '#051b34', padding: '10px 16px', borderRadius: '8px', border: '1px solid #14406B' }}>
+                      <p style={{ margin: 0, fontSize: '13px', color: '#88A9CD', fontFamily: 'system-ui, sans-serif' }}>
+                        IP: <strong style={{ color: '#B4CBE5' }}>{localNetworkInfo.ip}:{localNetworkInfo.port}</strong>
+                      </p>
+                      <p style={{ margin: '4px 0 0 0', fontSize: '13px', color: '#88A9CD', fontFamily: 'system-ui, sans-serif' }}>
+                        Secret: <code style={{ color: '#B4CBE5', backgroundColor: '#092B4F', padding: '2px 6px', borderRadius: '4px' }}>{localNetworkInfo.secret}</code>
+                      </p>
+                    </div>
                   </div>
                 ) : (
                   <p style={{ marginTop: '50px', color: '#5A80A6', fontStyle: 'italic', fontFamily: 'system-ui, sans-serif' }}>Generating secure token...</p>

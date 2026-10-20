@@ -69,7 +69,6 @@ function createWindow() {
   });
 }
 
-let expectedSecret: string | null = null;
 let currentShortcuts: any[] = [];
 
 ipcMain.on('set-uid', (event, secret) => {
