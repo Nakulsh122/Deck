@@ -11,7 +11,8 @@ export default defineConfig({
         entry: 'electron/main.ts',
         vite: {
           build: {
-            rollupOptions: {
+            rolldownOptions: {
+              external: ['@nut-tree-fork/nut-js', 'ws'],
               output: {
                 format: 'cjs',
               }
@@ -23,7 +24,7 @@ export default defineConfig({
         input: 'electron/preload.ts',
         vite: {
           build: {
-            rollupOptions: {
+            rolldownOptions: {
               output: {
                 format: 'cjs',
               }

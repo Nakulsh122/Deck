@@ -30,7 +30,8 @@
         {
           "cameraPermission": "Allow Free Deck to access the camera to scan the PC pairing QR code."
         }
-      ]
+      ],
+      "expo-status-bar"
     ],
     "web": {
       "favicon": "./assets/favicon.png"

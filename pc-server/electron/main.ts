@@ -1,9 +1,13 @@
 import { app, BrowserWindow, Tray, Menu, ipcMain, nativeImage } from 'electron';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { WebSocketServer } from 'ws';
-import { keyboard, Key, mouse, Point } from '@nut-tree-fork/nut-js';
+import { WebSocketServer, WebSocket } from 'ws';
+import { keyboard, Key } from '@nut-tree-fork/nut-js';
 import os from 'os';
+import { DEFAULT_SHORTCUTS } from '../src/utils/presets';
+import type { Shortcut } from '../src/utils/parser';
+
+keyboard.config.autoDelayMs = 40;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -13,6 +17,18 @@ let mainWindow: Electron.BrowserWindow | null = null;
 let tray: Electron.Tray | null = null;
 let wss: WebSocketServer | null = null;
 let expectedSecret: string | null = null;
+let pairingInfo: { ip: string; port: number; secret: string } | null = null;
+
+function ensurePairingInfo() {
+  if (!pairingInfo) {
+    const ip = getLocalIp();
+    const port = 8080;
+    const secret = Math.random().toString(36).substring(2, 15);
+    expectedSecret = secret;
+    pairingInfo = { ip, port, secret };
+  }
+  return pairingInfo;
+}
 
 function getLocalIp(): string {
   const interfaces = os.networkInterfaces();
@@ -65,12 +81,14 @@ function createWindow() {
 
   mainWindow.on('ready-to-show', () => {
     mainWindow?.show();
-    const ip = getLocalIp();
-    const port = 8080;
-    const secret = Math.random().toString(36).substring(2, 15);
-    expectedSecret = secret; // Set the expected secret for WebSocket
+    const info = ensurePairingInfo();
     // Send raw IP/Port/Secret to React UI
-    mainWindow?.webContents.send('pairing-info', { ip, port, secret });
+    mainWindow?.webContents.send('pairing-info', info);
+  });
+
+  mainWindow.webContents.on('did-finish-load', () => {
+    const info = ensurePairingInfo();
+    mainWindow?.webContents.send('pairing-info', info);
   });
 
   mainWindow.on('close', (event) => {
@@ -81,14 +99,178 @@ function createWindow() {
   });
 }
 
-let currentShortcuts: any[] = [];
+let currentShortcuts: Shortcut[] = [...DEFAULT_SHORTCUTS];
+const authenticatedClients = new Set<WebSocket>();
+
+const KEY_ALIAS_MAP: Record<string, Key> = {
+  alt: Key.LeftAlt,
+  leftalt: Key.LeftAlt,
+  rightalt: Key.RightAlt,
+  altgr: Key.RightAlt,
+  ctrl: Key.LeftControl,
+  control: Key.LeftControl,
+  leftctrl: Key.LeftControl,
+  leftcontrol: Key.LeftControl,
+  rightctrl: Key.RightControl,
+  rightcontrol: Key.RightControl,
+  strg: Key.LeftControl,
+  shift: Key.LeftShift,
+  leftshift: Key.LeftShift,
+  rightshift: Key.RightShift,
+  super: Key.LeftWin,
+  win: Key.LeftWin,
+  windows: Key.LeftWin,
+  leftwin: Key.LeftWin,
+  leftsuper: Key.LeftWin,
+  meta: Key.LeftWin,
+  cmd: Key.LeftWin,
+  tab: Key.Tab,
+  enter: Key.Return,
+  return: Key.Return,
+  esc: Key.Escape,
+  escape: Key.Escape,
+  space: Key.Space,
+  spacebar: Key.Space,
+  backspace: Key.Backspace,
+  del: Key.Delete,
+  delete: Key.Delete,
+  ins: Key.Insert,
+  insert: Key.Insert,
+  home: Key.Home,
+  end: Key.End,
+  pageup: Key.PageUp,
+  pgup: Key.PageUp,
+  pagedown: Key.PageDown,
+  pgdn: Key.PageDown,
+  up: Key.Up,
+  arrowup: Key.Up,
+  down: Key.Down,
+  arrowdown: Key.Down,
+  left: Key.Left,
+  arrowleft: Key.Left,
+  right: Key.Right,
+  arrowright: Key.Right,
+  print: Key.Print,
+  printscreen: Key.Print,
+  capslock: Key.CapsLock,
+  audioplay: Key.AudioPlay,
+  play: Key.AudioPlay,
+  playpause: Key.AudioPlay,
+  mediaplaypause: Key.AudioPlay,
+  audiopause: Key.AudioPause,
+  pause: Key.AudioPause,
+  audiostop: Key.AudioStop,
+  stop: Key.AudioStop,
+  audionext: Key.AudioNext,
+  next: Key.AudioNext,
+  nexttrack: Key.AudioNext,
+  audioprev: Key.AudioPrev,
+  prev: Key.AudioPrev,
+  prevtrack: Key.AudioPrev,
+  previous: Key.AudioPrev,
+  audiovolup: Key.AudioVolUp,
+  volup: Key.AudioVolUp,
+  volumeup: Key.AudioVolUp,
+  audiovoldown: Key.AudioVolDown,
+  voldown: Key.AudioVolDown,
+  volumedown: Key.AudioVolDown,
+  audiomute: Key.AudioMute,
+  mute: Key.AudioMute,
+  volumemute: Key.AudioMute,
+  ',': Key.Comma,
+  comma: Key.Comma,
+  '.': Key.Period,
+  period: Key.Period,
+  '/': Key.Slash,
+  slash: Key.Slash,
+  '-': Key.Minus,
+  minus: Key.Minus,
+  '=': Key.Equal,
+  equal: Key.Equal,
+  '[': Key.LeftBracket,
+  ']': Key.RightBracket,
+  '\\': Key.Backslash,
+  ';': Key.Semicolon,
+  "'": Key.Quote,
+  '`': Key.Grave,
+};
+
+function parseKeysToNutKeys(keysStr: string): Key[] {
+  if (!keysStr || !keysStr.trim()) {
+    throw new Error('Empty shortcut keys');
+  }
+
+  const tokens = keysStr
+    .split('+')
+    .map((t) => t.trim())
+    .filter(Boolean);
+
+  const mapped: Key[] = [];
+  for (const token of tokens) {
+    const normalized = token.toLowerCase().replace(/[\s_-]+/g, '');
+    if (KEY_ALIAS_MAP[normalized] !== undefined) {
+      mapped.push(KEY_ALIAS_MAP[normalized]);
+      continue;
+    }
+    if (KEY_ALIAS_MAP[token.toLowerCase()] !== undefined) {
+      mapped.push(KEY_ALIAS_MAP[token.toLowerCase()]);
+      continue;
+    }
+    if (/^[a-z]$/i.test(token)) {
+      const upper = token.toUpperCase() as keyof typeof Key;
+      if (Key[upper] !== undefined) {
+        mapped.push(Key[upper]);
+        continue;
+      }
+    }
+    if (/^[0-9]$/.test(token)) {
+      const numKey = `Num${token}` as keyof typeof Key;
+      if (Key[numKey] !== undefined) {
+        mapped.push(Key[numKey]);
+        continue;
+      }
+    }
+    if (/^f([1-9]|1[0-9]|2[0-4])$/i.test(token)) {
+      const fnKey = token.toUpperCase() as keyof typeof Key;
+      if (Key[fnKey] !== undefined) {
+        mapped.push(Key[fnKey]);
+        continue;
+      }
+    }
+    const exactMatch = (Object.keys(Key) as Array<keyof typeof Key>).find(
+      (k) => k.toLowerCase() === token.toLowerCase() && typeof Key[k] === 'number'
+    );
+    if (exactMatch !== undefined) {
+      mapped.push(Key[exactMatch]);
+      continue;
+    }
+    throw new Error(`Unsupported key token: "${token}"`);
+  }
+
+  return mapped;
+}
+
+async function executeKeyShortcut(keysStr: string) {
+  const keys = parseKeysToNutKeys(keysStr);
+  await keyboard.type(...keys);
+}
+
+ipcMain.handle('get-pairing-info', () => {
+  return ensurePairingInfo();
+});
 
 ipcMain.on('set-uid', (event, secret) => {
   expectedSecret = secret;
 });
 
 ipcMain.on('sync-shortcuts', (event, list) => {
-  currentShortcuts = list;
+  currentShortcuts = Array.isArray(list) && list.length > 0 ? list : [...DEFAULT_SHORTCUTS];
+  const payload = JSON.stringify({ type: 'SHORTCUTS', shortcuts: currentShortcuts });
+  for (const client of authenticatedClients) {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(payload);
+    }
+  }
 });
 
 function setupTray() {
@@ -125,6 +307,7 @@ function setupWebSocket() {
         if (!authenticated) {
           if (cmd.type === 'AUTH' && expectedSecret && cmd.secret === expectedSecret) {
             authenticated = true;
+            authenticatedClients.add(ws);
             console.log(`[WebSocket] Client ${clientIp} authenticated securely!`);
             ws.send(JSON.stringify({ type: 'AUTH_SUCCESS' }));
           } else {
@@ -138,7 +321,27 @@ function setupWebSocket() {
           console.log(`[WebSocket] Sending ${currentShortcuts.length} shortcuts to client.`);
           ws.send(JSON.stringify({ type: 'SHORTCUTS', shortcuts: currentShortcuts }));
         } else if (cmd.type === 'KEY_PRESS') {
-          console.log('[WebSocket] Key pressed:', cmd.keys, cmd.command);
+          console.log('[WebSocket] Executing shortcut:', cmd.keys, cmd.command);
+          try {
+            await executeKeyShortcut(cmd.keys);
+            ws.send(JSON.stringify({
+              type: 'EXEC_RESULT',
+              ok: true,
+              id: cmd.id,
+              keys: cmd.keys,
+              command: cmd.command,
+            }));
+          } catch (execErr: any) {
+            console.error('[WebSocket] Shortcut execution failed:', execErr);
+            ws.send(JSON.stringify({
+              type: 'EXEC_RESULT',
+              ok: false,
+              id: cmd.id,
+              keys: cmd.keys,
+              command: cmd.command,
+              error: execErr?.message || 'Failed to execute key shortcut',
+            }));
+          }
         }
       } catch (e) {
         console.error('Error parsing command', e);
@@ -146,6 +349,7 @@ function setupWebSocket() {
     });
 
     ws.on('close', () => {
+      authenticatedClients.delete(ws);
       console.log(`[WebSocket] Client ${clientIp} disconnected.`);
     });
   });

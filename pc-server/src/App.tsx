@@ -5,6 +5,7 @@ import { signInWithPopup } from 'firebase/auth'
 import type { User } from 'firebase/auth'
 import { doc, setDoc, onSnapshot } from 'firebase/firestore'
 import type { Shortcut } from './utils/parser'
+import { DEFAULT_SHORTCUTS } from './utils/presets'
 
 function App() {
   const [user, setUser] = useState<User | null>(null)
@@ -13,7 +14,10 @@ function App() {
   const [shortcutText, setShortcutText] = useState('')
   const [importCount, setImportCount] = useState(0)
   const [activeTab, setActiveTab] = useState<'pair' | 'shortcuts'>('pair')
-  const [savedShortcuts, setSavedShortcuts] = useState<Shortcut[]>([])
+  const [savedShortcuts, setSavedShortcuts] = useState<Shortcut[]>(DEFAULT_SHORTCUTS)
+  const [newFolder, setNewFolder] = useState('System')
+  const [newKeys, setNewKeys] = useState('')
+  const [newLabel, setNewLabel] = useState('')
 
   const [started, setStarted] = useState(false)
 
@@ -23,6 +27,11 @@ function App() {
       (window as any).electronAPI.onPairingInfo((info: any) => {
         setLocalNetworkInfo({ ip: info.ip, port: info.port, secret: info.secret })
       })
+      if ((window as any).electronAPI.getPairingInfo) {
+        (window as any).electronAPI.getPairingInfo().then((info: any) => {
+          if (info) setLocalNetworkInfo({ ip: info.ip, port: info.port, secret: info.secret })
+        })
+      }
     } else {
       // Mock for web preview
       setLocalNetworkInfo({ ip: '192.168.1.100', port: 8080, secret: 'devsecret' })
@@ -35,16 +44,36 @@ function App() {
     return () => unsubscribe()
   }, [])
 
+  const persistShortcuts = async (list: Shortcut[]) => {
+    setSavedShortcuts(list);
+    if ((window as any).electronAPI && (window as any).electronAPI.syncShortcuts) {
+      (window as any).electronAPI.syncShortcuts(list);
+    }
+    if (user) {
+      const shortcutsRef = doc(db, 'users', user.uid, 'config', 'shortcuts');
+      await setDoc(shortcutsRef, { list });
+    }
+  };
+
   useEffect(() => {
     if (user) {
       const shortcutsRef = doc(db, 'users', user.uid, 'config', 'shortcuts')
       const unsub = onSnapshot(shortcutsRef, (docSnap) => {
-        if (docSnap.exists()) {
-          const list = docSnap.data().list || [];
+        if (docSnap.exists() && Array.isArray(docSnap.data().list) && docSnap.data().list.length > 0) {
+          const list = docSnap.data().list;
           setSavedShortcuts(list);
           if ((window as any).electronAPI && (window as any).electronAPI.syncShortcuts) {
             (window as any).electronAPI.syncShortcuts(list);
           }
+        } else {
+          // Seed default folders (System, YouTube, Spotify, Media) on first run
+          setSavedShortcuts(DEFAULT_SHORTCUTS);
+          if ((window as any).electronAPI && (window as any).electronAPI.syncShortcuts) {
+            (window as any).electronAPI.syncShortcuts(DEFAULT_SHORTCUTS);
+          }
+          setDoc(shortcutsRef, { list: DEFAULT_SHORTCUTS }).catch((err) =>
+            console.error('Failed to seed default shortcuts:', err)
+          );
         }
       })
       return () => unsub()
@@ -63,8 +92,7 @@ function App() {
     try {
       const { parseSxhkdrc } = await import('./utils/parser');
       const shortcuts = parseSxhkdrc(shortcutText);
-      const shortcutsRef = doc(db, 'users', user.uid, 'config', 'shortcuts');
-      await setDoc(shortcutsRef, { list: shortcuts });
+      await persistShortcuts(shortcuts);
       setImportCount(shortcuts.length);
       setShortcutText('');
       setTimeout(() => setImportCount(0), 3000);
@@ -72,6 +100,28 @@ function App() {
     } catch (e) {
       console.error('Failed to parse or save', e);
     }
+  };
+
+  const handleAddShortcut = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newKeys.trim() || !newLabel.trim()) return;
+    const item: Shortcut = {
+      id: `custom-${Date.now()}`,
+      folder: newFolder.trim() || 'System',
+      keys: newKeys.trim(),
+      command: newLabel.trim(),
+    };
+    await persistShortcuts([item, ...savedShortcuts]);
+    setNewKeys('');
+    setNewLabel('');
+  };
+
+  const handleDeleteShortcut = async (id: string) => {
+    await persistShortcuts(savedShortcuts.filter((s) => s.id !== id));
+  };
+
+  const handleResetDefaults = async () => {
+    await persistShortcuts(DEFAULT_SHORTCUTS);
   };
 
   return (
@@ -210,27 +260,72 @@ function App() {
             </div>
           ) : (
             <div style={{ width: '100%', textAlign: 'left' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '24px' }}>
-                <h3 style={{ fontSize: '2rem', fontWeight: 800, color: '#B4CBE5' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px', flexWrap: 'wrap', gap: '12px' }}>
+                <h3 style={{ fontSize: '2rem', fontWeight: 800, color: '#B4CBE5', margin: 0 }}>
                   My Shortcuts
                 </h3>
-                <span style={{ fontFamily: 'system-ui, sans-serif', fontSize: '14px', color: '#092B4F', backgroundColor: '#B4CBE5', padding: '4px 12px', borderRadius: '20px', fontWeight: 700 }}>
-                  {savedShortcuts.length} total
-                </span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                  <button
+                    onClick={handleResetDefaults}
+                    style={{ fontFamily: 'system-ui, sans-serif', fontSize: '13px', color: '#B4CBE5', backgroundColor: '#051b34', border: '1px solid #14406B', padding: '6px 14px', borderRadius: '20px', fontWeight: 700, cursor: 'pointer' }}
+                  >
+                    Load Default Deck
+                  </button>
+                  <span style={{ fontFamily: 'system-ui, sans-serif', fontSize: '14px', color: '#092B4F', backgroundColor: '#B4CBE5', padding: '4px 12px', borderRadius: '20px', fontWeight: 700 }}>
+                    {savedShortcuts.length} total
+                  </span>
+                </div>
               </div>
+
+              <form onSubmit={handleAddShortcut} style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginBottom: '24px', backgroundColor: '#051b34', padding: '16px', borderRadius: '8px', border: '2px solid #14406B', fontFamily: 'system-ui, sans-serif' }}>
+                <input
+                  value={newFolder}
+                  onChange={(e) => setNewFolder(e.target.value)}
+                  placeholder="Folder (e.g. YouTube)"
+                  style={{ flex: '1 1 130px', padding: '10px 12px', borderRadius: '6px', border: '1px solid #14406B', backgroundColor: '#092B4F', color: '#B4CBE5', fontSize: '14px' }}
+                />
+                <input
+                  value={newKeys}
+                  onChange={(e) => setNewKeys(e.target.value)}
+                  placeholder="Keys (e.g. Alt + Tab)"
+                  style={{ flex: '1 1 160px', padding: '10px 12px', borderRadius: '6px', border: '1px solid #14406B', backgroundColor: '#092B4F', color: '#B4CBE5', fontSize: '14px' }}
+                />
+                <input
+                  value={newLabel}
+                  onChange={(e) => setNewLabel(e.target.value)}
+                  placeholder="Button Label (e.g. Switch Window)"
+                  style={{ flex: '1 1 180px', padding: '10px 12px', borderRadius: '6px', border: '1px solid #14406B', backgroundColor: '#092B4F', color: '#B4CBE5', fontSize: '14px' }}
+                />
+                <button
+                  type="submit"
+                  disabled={!newKeys.trim() || !newLabel.trim()}
+                  style={{ padding: '10px 18px', borderRadius: '6px', border: 'none', backgroundColor: newKeys.trim() && newLabel.trim() ? '#B4CBE5' : '#14406B', color: newKeys.trim() && newLabel.trim() ? '#092B4F' : '#5A80A6', fontWeight: 800, cursor: newKeys.trim() && newLabel.trim() ? 'pointer' : 'not-allowed' }}
+                >
+                  + Add
+                </button>
+              </form>
               
               {savedShortcuts.length === 0 ? (
                 <div style={{ padding: '40px', textAlign: 'center', backgroundColor: '#051b34', borderRadius: '8px', border: '2px dashed #14406B' }}>
-                  <p style={{ color: '#5A80A6', fontFamily: 'system-ui, sans-serif' }}>No shortcuts found. Import them from the Pair Device tab.</p>
+                  <p style={{ color: '#5A80A6', fontFamily: 'system-ui, sans-serif' }}>No shortcuts found. Click "Load Default Deck" or add one above.</p>
                 </div>
               ) : (
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: '16px' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: '16px' }}>
                   {savedShortcuts.map((sc) => (
-                    <div key={sc.id} style={{ backgroundColor: '#051b34', padding: '20px', borderRadius: '8px', border: '2px solid #14406B', boxShadow: '0 4px 12px rgba(0,0,0,0.1)' }}>
-                      <div style={{ fontFamily: 'system-ui, sans-serif', fontSize: '12px', color: '#5A80A6', textTransform: 'uppercase', letterSpacing: '0.05em', marginBottom: '12px', fontWeight: 700 }}>
-                        Folder: {sc.folder}
+                    <div key={sc.id} style={{ backgroundColor: '#051b34', padding: '18px', borderRadius: '8px', border: '2px solid #14406B', boxShadow: '0 4px 12px rgba(0,0,0,0.1)', position: 'relative' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
+                        <div style={{ fontFamily: 'system-ui, sans-serif', fontSize: '12px', color: '#5A80A6', textTransform: 'uppercase', letterSpacing: '0.05em', fontWeight: 700 }}>
+                          Folder: {sc.folder}
+                        </div>
+                        <button
+                          onClick={() => handleDeleteShortcut(sc.id)}
+                          title="Remove shortcut"
+                          style={{ background: 'none', border: 'none', color: '#ff6b6b', cursor: 'pointer', fontSize: '16px', fontWeight: 800, lineHeight: 1 }}
+                        >
+                          ×
+                        </button>
                       </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '16px', flexWrap: 'wrap' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '14px', flexWrap: 'wrap' }}>
                         {sc.keys.split('+').map((k, i) => (
                           <React.Fragment key={i}>
                             <span style={{ backgroundColor: '#B4CBE5', padding: '4px 10px', borderRadius: '6px', fontSize: '13px', fontFamily: 'monospace', color: '#092B4F', fontWeight: 800 }}>
@@ -240,7 +335,7 @@ function App() {
                           </React.Fragment>
                         ))}
                       </div>
-                      <div style={{ fontSize: '14px', color: '#B4CBE5', fontFamily: 'monospace', backgroundColor: '#092B4F', padding: '10px', borderRadius: '6px', border: '1px solid #14406B' }}>
+                      <div style={{ fontSize: '14px', color: '#B4CBE5', fontFamily: 'system-ui, sans-serif', fontWeight: 700, backgroundColor: '#092B4F', padding: '10px', borderRadius: '6px', border: '1px solid #14406B' }}>
                         {sc.command}
                       </div>
                     </div>
