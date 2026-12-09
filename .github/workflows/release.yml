@@ -23,10 +23,10 @@ jobs:
         working-directory: pc-server
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: 'npm'
@@ -47,11 +47,10 @@ jobs:
         run: npm run dist:win
 
       - name: Upload Windows binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-pc-server
-          path: |
-            pc-server/release/*.exe
+          path: pc-server/release/*.exe
 
   build-mobile-apk:
     name: Build Android Mobile APK
@@ -61,23 +60,20 @@ jobs:
         working-directory: mobile-app
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: 'mobile-app/package-lock.json'
 
       - name: Setup Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: 'temurin'
           java-version: '17'
-
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
 
       - name: Install dependencies
         run: npm ci
@@ -95,7 +91,7 @@ jobs:
           cp app/build/outputs/apk/release/app-release.apk ../../FreeDeck-Android.apk
 
       - name: Upload Android APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: android-mobile-app
           path: FreeDeck-Android.apk
@@ -105,26 +101,24 @@ jobs:
     needs: [build-pc-server, build-mobile-apk]
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
 
-      - name: Determine release tag
-        id: tag
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag }}
         run: |
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" release-assets/* --clobber
           else
-            echo "name=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+            gh release create "$TAG_NAME" release-assets/* \
+              --title "FreeDeck $TAG_NAME" \
+              --generate-notes
           fi
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.tag.outputs.name }}
-          name: FreeDeck ${{ steps.tag.outputs.name }}
-          generate_release_notes: true
-          files: |
-            release-assets/*
