@@ -1,63 +1,56 @@
-# FreeDeck — Remote PC Shortcut Deck
+# FreeDeck
 
-FreeDeck turns your Android phone into a low-latency, folder-themed shortcut deck for your Windows PC over local Wi-Fi.
-
----
-
-## Download (GitHub Releases)
-
-Download both apps directly from the **[Releases](https://github.com/Nakulsh122/Deck/releases)** page:
-
-1. **PC Server (Windows):**
-   * `FreeDeck Setup x.x.x.exe` — Windows installer (automatically configures the port `8080` firewall rule and system tray).
-   * `FreeDeck x.x.x.exe` — Portable standalone executable (no install required).
-2. **Mobile App (Android):**
-   * `FreeDeck-Android.apk` — Install on your Android phone (enable *Install unknown apps* if prompted).
+**FreeDeck** turns your Android phone into a low-latency, wireless shortcut deck for your Windows PC over your local Wi-Fi network — no subscriptions, cables, or extra hardware required.
 
 ---
 
-## Quick Start
+## Key Features
 
-1. Launch **FreeDeck** on your Windows PC. It opens directly on the **Pair Device** tab with a QR code and runs in the system tray.
-2. Open **FreeDeck** on your Android phone (connected to the same Wi-Fi network) and tap **Pair with PC**.
-3. Scan the QR code shown on your PC (or switch to **Manual IP** to enter the IP, port `8080`, and secret).
-4. **Seamless Auto-Reconnect:** Your phone remembers the paired PC and automatically reconnects when you reopen the app.
-
----
-
-## Features
-
-* **Themed Folder Box Layout:** Ready-to-use **System** (`Alt + Tab` window switcher, browser tab navigation, Show Desktop), **YouTube**, **Spotify**, and **Media** folders out of the box.
-* **One-Tap Execution:** Tap any tile on your phone to execute keyboard shortcuts and media controls instantly on your PC via `@nut-tree-fork/nut-js`.
-* **Add Folders & Shortcuts Anywhere:** Create new custom folders and button combos directly from the mobile app (`+ New`) or the PC **Deck Studio** tab—changes sync live in both directions and persist locally on the PC.
-* **Optional Cloud Sync:** Optionally sign in with Google on the PC app to back up your shortcut layout to Firebase Firestore.
+* **Folder-Themed Box Layout:** Organize actions into clean, color-coded deck folders with built-in presets ready out of the box:
+  * **System:** Switch Window (`Alt + Tab`), Next/Previous Browser Tab (`Ctrl + Tab` / `Ctrl + Shift + Tab`), Close Tab (`Ctrl + W`), Show Desktop (`Win + D`), and Task View (`Win + Tab`).
+  * **YouTube:** Play/Pause (`K`), Back/Forward 10s (`J` / `L`), Mute (`M`), Fullscreen (`F`), Captions (`C`), and Next/Previous Video.
+  * **Spotify & Media:** Global Play/Pause, Next/Previous Track, Volume Up/Down, and Mute (works even when Spotify is minimized).
+* **Instant One-Tap Execution:** Tap any button on your phone to trigger real keyboard shortcuts and media keys on your PC in milliseconds via WebSockets and `@nut-tree-fork/nut-js`.
+* **Create Folders & Shortcuts Anywhere:** Add new folders and custom key combinations directly from the **mobile app** (`+ New`) or the PC **Deck Studio** tab — changes sync live in both directions and persist locally.
+* **Scan Once, Auto-Reconnect Forever:** Pair via QR code (or manual IP) once. Your phone remembers the PC and reconnects automatically whenever you reopen the app.
+* **Runs Quietly in the System Tray:** Closing the FreeDeck PC window keeps the server active in the Windows system tray and can launch automatically at login.
+* **Optional Google Cloud Sync:** Sign in with Google on the PC app (`Sync with Google`) to back up your custom folders and shortcuts to Firebase Firestore and restore them on another PC.
 
 ---
 
-## Development
+## Download & Quick Start
 
-### PC Server (`pc-server/`)
+Download the latest release directly from **[GitHub Releases](https://github.com/Nakulsh122/Deck/releases)**:
+
+1. **Windows PC:** Download and run **`FreeDeck Setup x.x.x.exe`** (automatically configures the Windows Defender Firewall rule for port `8080`).
+2. **Android Phone:** Download and install **`FreeDeck-Android.apk`** (enable *Install unknown apps* if prompted).
+3. **Pair:**
+   * Make sure your PC and phone are on the same Wi-Fi network.
+   * Launch **FreeDeck** on your PC (it opens on **Pair Device** with your QR code).
+   * Open **FreeDeck** on your phone → **Pair with PC** → scan the QR code.
+
+---
+
+## How It Works
+
+* **PC Server (`pc-server/`):** An Electron + React desktop app that runs a local HTTP/WebSocket server on port `8080`, persists your pairing secret and shortcuts locally (`AppData`), and simulates native keystrokes via `@nut-tree-fork/nut-js`.
+* **Mobile Client (`mobile-app/`):** A React Native (Expo SDK 58) app featuring QR pairing, `AsyncStorage` auto-reconnect, Android gesture navigation support, and a tactile box-grid controller.
+
+---
+
+## Development Setup
+
 ```powershell
+# 1. PC Server (Electron + Vite)
 cd pc-server
 npm install
-npm run dev       # Run Electron + Vite in dev mode
-npm run dist:win  # Build Windows NSIS installer & portable .exe into pc-server/release/
-```
+npm run dev        # Run in dev mode
+npm run dist:win   # Build Windows setup installer into pc-server/release/
 
-### Mobile App (`mobile-app/`)
-```powershell
+# 2. Mobile App (Expo Go SDK 58)
 cd mobile-app
 npm install
-npx expo start    # Run in Expo Go (SDK 58)
+npx expo start
 ```
 
----
-
-## Publishing a Release to GitHub
-
-The workflow in [release.yml](.github/workflows/release.yml) automatically builds the Windows installer, Windows portable `.exe`, and Android APK and attaches all three to a GitHub Release whenever you push a version tag (or trigger it manually from **Actions → Build & Publish FreeDeck Release**):
-
-```powershell
-git tag v1.0.0
-git push origin v1.0.0
-```
+Releases are built and published automatically (Windows Setup `.exe` + Android `.apk`) via [release.yml](.github/workflows/release.yml) when pushing a `v*` tag. See [RELEASE.md](RELEASE.md) for release notes and publishing steps.

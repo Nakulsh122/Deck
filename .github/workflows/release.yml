@@ -35,7 +35,7 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Build Windows installer & portable exe
+      - name: Build Windows installer
         env:
           VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
           VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
@@ -46,11 +46,11 @@ jobs:
           VITE_FIREBASE_MEASUREMENT_ID: ${{ secrets.VITE_FIREBASE_MEASUREMENT_ID }}
         run: npm run dist:win
 
-      - name: Upload Windows binaries
+      - name: Upload Windows installer
         uses: actions/upload-artifact@v7
         with:
           name: windows-pc-server
-          path: pc-server/release/*.exe
+          path: pc-server/release/FreeDeck Setup *.exe
 
   build-mobile-apk:
     name: Build Android Mobile APK
