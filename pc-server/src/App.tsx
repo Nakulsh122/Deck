@@ -1,102 +1,170 @@
-import React, { useState, useEffect } from 'react'
-import { QRCodeSVG } from 'qrcode.react'
-import { auth, db, googleProvider } from './firebase'
-import { signInWithPopup } from 'firebase/auth'
-import type { User } from 'firebase/auth'
-import { doc, setDoc, onSnapshot } from 'firebase/firestore'
-import type { Shortcut } from './utils/parser'
-import { DEFAULT_SHORTCUTS } from './utils/presets'
+import React, { useState, useEffect, useMemo } from 'react';
+import { QRCodeSVG } from 'qrcode.react';
+import { auth, db, googleProvider, isFirebaseConfigured } from './firebase';
+import { signInWithPopup, signOut } from 'firebase/auth';
+import type { User } from 'firebase/auth';
+import { doc, setDoc, onSnapshot } from 'firebase/firestore';
+import type { Shortcut } from './utils/parser';
+import { DEFAULT_SHORTCUTS } from './utils/presets';
+
+interface PairingInfo {
+  ip: string;
+  port: number;
+  secret: string;
+  pcName?: string;
+}
+
+function getFolderAccent(folder: string): { accent: string; bg: string; border: string } {
+  const key = folder.trim().toLowerCase();
+  if (key.includes('youtube') || key === 'yt') {
+    return { accent: '#FF4E45', bg: '#261015', border: '#7F1D1D' };
+  }
+  if (key.includes('spotify') || key.includes('music')) {
+    return { accent: '#1DB954', bg: '#092416', border: '#14532D' };
+  }
+  if (key.includes('system') || key.includes('window') || key.includes('tab')) {
+    return { accent: '#38BDF8', bg: '#0A223B', border: '#1E4E79' };
+  }
+  if (key.includes('media')) {
+    return { accent: '#A78BFA', bg: '#191334', border: '#4C1D95' };
+  }
+  return { accent: '#93C5FD', bg: '#061A31', border: '#163D66' };
+}
 
 function App() {
-  const [user, setUser] = useState<User | null>(null)
-  const [localNetworkInfo, setLocalNetworkInfo] = useState<{ ip: string, port: number, secret: string } | null>(null)
-  const [error, setError] = useState('')
-  const [shortcutText, setShortcutText] = useState('')
-  const [importCount, setImportCount] = useState(0)
-  const [activeTab, setActiveTab] = useState<'pair' | 'shortcuts'>('pair')
-  const [savedShortcuts, setSavedShortcuts] = useState<Shortcut[]>(DEFAULT_SHORTCUTS)
-  const [newFolder, setNewFolder] = useState('System')
-  const [newKeys, setNewKeys] = useState('')
-  const [newLabel, setNewLabel] = useState('')
+  const [user, setUser] = useState<User | null>(null);
+  const [localNetworkInfo, setLocalNetworkInfo] = useState<PairingInfo | null>(null);
+  const [connectedClients, setConnectedClients] = useState(0);
+  const [error, setError] = useState('');
+  const [shortcutText, setShortcutText] = useState('');
+  const [importCount, setImportCount] = useState(0);
+  const [activeTab, setActiveTab] = useState<'pair' | 'shortcuts'>('pair');
+  const [savedShortcuts, setSavedShortcuts] = useState<Shortcut[]>(DEFAULT_SHORTCUTS);
+  const [selectedFolder, setSelectedFolder] = useState<string>('All');
+  const [copiedPayload, setCopiedPayload] = useState(false);
 
-  const [started, setStarted] = useState(false)
+  const [newFolder, setNewFolder] = useState('System');
+  const [newKeys, setNewKeys] = useState('');
+  const [newLabel, setNewLabel] = useState('');
 
   useEffect(() => {
-    // Listen for raw network info from main process
-    if ((window as any).electronAPI) {
-      (window as any).electronAPI.onPairingInfo((info: any) => {
-        setLocalNetworkInfo({ ip: info.ip, port: info.port, secret: info.secret })
-      })
-      if ((window as any).electronAPI.getPairingInfo) {
-        (window as any).electronAPI.getPairingInfo().then((info: any) => {
-          if (info) setLocalNetworkInfo({ ip: info.ip, port: info.port, secret: info.secret })
-        })
-      }
+    const api = (window as any).electronAPI;
+    let unsubPairing: (() => void) | undefined;
+    let unsubShortcuts: (() => void) | undefined;
+    let unsubClients: (() => void) | undefined;
+
+    if (api) {
+      unsubPairing = api.onPairingInfo?.((info: PairingInfo) => {
+        setLocalNetworkInfo(info);
+      });
+      unsubShortcuts = api.onShortcutsUpdated?.((list: Shortcut[]) => {
+        if (Array.isArray(list)) {
+          setSavedShortcuts(list);
+          if (auth?.currentUser && db) {
+            const shortcutsRef = doc(db, 'users', auth.currentUser.uid, 'config', 'shortcuts');
+            setDoc(shortcutsRef, { list }).catch(() => {});
+          }
+        }
+      });
+      unsubClients = api.onClientsChanged?.((count: number) => {
+        setConnectedClients(count);
+      });
+
+      api.getPairingInfo?.().then((info: PairingInfo) => {
+        if (info) setLocalNetworkInfo(info);
+      });
+      api.getShortcuts?.().then((list: Shortcut[]) => {
+        if (Array.isArray(list) && list.length > 0) setSavedShortcuts(list);
+      });
+      api.getClientCount?.().then((count: number) => {
+        if (typeof count === 'number') setConnectedClients(count);
+      });
     } else {
-      // Mock for web preview
-      setLocalNetworkInfo({ ip: '192.168.1.100', port: 8080, secret: 'devsecret' })
+      setLocalNetworkInfo({ ip: '192.168.1.100', port: 8080, secret: 'devsecret', pcName: 'Web Preview' });
     }
 
-    const unsubscribe = auth.onAuthStateChanged((u) => {
-      setUser(u)
-      if (u) setStarted(true)
-    })
-    return () => unsubscribe()
-  }, [])
+    const unsubscribe = auth
+      ? auth.onAuthStateChanged((u) => {
+          setUser(u);
+        })
+      : () => {};
+
+    return () => {
+      unsubscribe();
+      unsubPairing?.();
+      unsubShortcuts?.();
+      unsubClients?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!user || !db) return;
+    const shortcutsRef = doc(db, 'users', user.uid, 'config', 'shortcuts');
+    const unsub = onSnapshot(shortcutsRef, (docSnap) => {
+      if (docSnap.exists() && Array.isArray(docSnap.data().list) && docSnap.data().list.length > 0) {
+        const list = docSnap.data().list as Shortcut[];
+        setSavedShortcuts(list);
+        (window as any).electronAPI?.syncShortcuts?.(list);
+      } else {
+        (window as any).electronAPI?.getShortcuts?.().then((localList: Shortcut[]) => {
+          const initial = Array.isArray(localList) && localList.length > 0 ? localList : DEFAULT_SHORTCUTS;
+          setSavedShortcuts(initial);
+          setDoc(shortcutsRef, { list: initial }).catch(() => {});
+        });
+      }
+    });
+    return () => unsub();
+  }, [user]);
+
+  const folderList = useMemo(() => {
+    const names = Array.from(new Set(savedShortcuts.map((s) => s.folder || 'General')));
+    return ['All', ...names];
+  }, [savedShortcuts]);
+
+  const filteredShortcuts = useMemo(() => {
+    if (selectedFolder === 'All') return savedShortcuts;
+    return savedShortcuts.filter((s) => (s.folder || 'General') === selectedFolder);
+  }, [savedShortcuts, selectedFolder]);
 
   const persistShortcuts = async (list: Shortcut[]) => {
     setSavedShortcuts(list);
-    if ((window as any).electronAPI && (window as any).electronAPI.syncShortcuts) {
-      (window as any).electronAPI.syncShortcuts(list);
-    }
-    if (user) {
+    (window as any).electronAPI?.syncShortcuts?.(list);
+    if (user && db) {
       const shortcutsRef = doc(db, 'users', user.uid, 'config', 'shortcuts');
       await setDoc(shortcutsRef, { list });
     }
   };
 
-  useEffect(() => {
-    if (user) {
-      const shortcutsRef = doc(db, 'users', user.uid, 'config', 'shortcuts')
-      const unsub = onSnapshot(shortcutsRef, (docSnap) => {
-        if (docSnap.exists() && Array.isArray(docSnap.data().list) && docSnap.data().list.length > 0) {
-          const list = docSnap.data().list;
-          setSavedShortcuts(list);
-          if ((window as any).electronAPI && (window as any).electronAPI.syncShortcuts) {
-            (window as any).electronAPI.syncShortcuts(list);
-          }
-        } else {
-          // Seed default folders (System, YouTube, Spotify, Media) on first run
-          setSavedShortcuts(DEFAULT_SHORTCUTS);
-          if ((window as any).electronAPI && (window as any).electronAPI.syncShortcuts) {
-            (window as any).electronAPI.syncShortcuts(DEFAULT_SHORTCUTS);
-          }
-          setDoc(shortcutsRef, { list: DEFAULT_SHORTCUTS }).catch((err) =>
-            console.error('Failed to seed default shortcuts:', err)
-          );
-        }
-      })
-      return () => unsub()
-    }
-  }, [user])
-
   const login = () => {
-    signInWithPopup(auth, googleProvider).catch(err => {
-      console.error(err)
-      setError(err.message)
-    })
-  }
+    if (!auth) return;
+    setError('');
+    signInWithPopup(auth, googleProvider).catch((err) => {
+      console.error(err);
+      setError(err.message);
+    });
+  };
+
+  const logout = () => {
+    if (!auth) return;
+    signOut(auth).catch((err) => console.error(err));
+  };
+
+  const handleRegenerateSecret = async () => {
+    const updated = await (window as any).electronAPI?.regenerateSecret?.();
+    if (updated) setLocalNetworkInfo(updated);
+  };
 
   const handleImport = async () => {
-    if (!shortcutText.trim() || !user) return;
+    if (!shortcutText.trim()) return;
     try {
       const { parseSxhkdrc } = await import('./utils/parser');
       const shortcuts = parseSxhkdrc(shortcutText);
-      await persistShortcuts(shortcuts);
+      if (shortcuts.length === 0) return;
+      await persistShortcuts([...shortcuts, ...savedShortcuts]);
       setImportCount(shortcuts.length);
       setShortcutText('');
       setTimeout(() => setImportCount(0), 3000);
-      setActiveTab('shortcuts'); // Switch to tab to show them
+      setActiveTab('shortcuts');
     } catch (e) {
       console.error('Failed to parse or save', e);
     }
@@ -106,7 +174,7 @@ function App() {
     e.preventDefault();
     if (!newKeys.trim() || !newLabel.trim()) return;
     const item: Shortcut = {
-      id: `custom-${Date.now()}`,
+      id: `pc-${Date.now()}`,
       folder: newFolder.trim() || 'System',
       keys: newKeys.trim(),
       command: newLabel.trim(),
@@ -121,233 +189,622 @@ function App() {
   };
 
   const handleResetDefaults = async () => {
+    setSelectedFolder('All');
     await persistShortcuts(DEFAULT_SHORTCUTS);
   };
 
+  const qrPayload = localNetworkInfo
+    ? JSON.stringify({
+        ip: localNetworkInfo.ip,
+        port: localNetworkInfo.port,
+        secret: localNetworkInfo.secret,
+      })
+    : '';
+
   return (
-    <div style={{ padding: '40px 20px', fontFamily: '"Arial Black", "Montserrat", sans-serif', textAlign: 'center', backgroundColor: '#092B4F', color: '#B4CBE5', height: '100%', width: '100%', overflowY: 'auto', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
-      
-      {!started ? (
-        <div style={{ marginTop: '80px', maxWidth: '420px', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
-          <h1 style={{ fontSize: '3.5rem', fontWeight: 900, letterSpacing: '-0.02em', marginBottom: '24px', color: '#B4CBE5' }}>
-            FreeDeck
-          </h1>
-          <p style={{ fontFamily: 'system-ui, sans-serif', fontSize: '18px', color: '#88A9CD', lineHeight: '1.6', marginBottom: '50px', letterSpacing: '0.01em' }}>
-            A profoundly simple way to control your environment. Perfect your workflow with elegance.
-          </p>
-          <button 
-            onClick={() => setStarted(true)}
-            style={{ padding: '16px 48px', fontSize: '16px', fontWeight: 800, letterSpacing: '0.02em', cursor: 'pointer', borderRadius: '8px', border: 'none', backgroundColor: '#B4CBE5', color: '#092B4F', transition: 'all 0.2s ease' }}
+    <div
+      style={{
+        fontFamily: 'system-ui, -apple-system, Segoe UI, Roboto, sans-serif',
+        backgroundColor: '#07182B',
+        color: '#E2EEFA',
+        height: '100%',
+        width: '100%',
+        overflowY: 'auto',
+        display: 'flex',
+        flexDirection: 'column',
+      }}
+    >
+      {/* Top Navigation Header */}
+      <header
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          padding: '16px 28px',
+          backgroundColor: '#09203A',
+          borderBottom: '1px solid #14365C',
+          flexWrap: 'wrap',
+          gap: '12px',
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
+          <img
+            src="/logo.png"
+            alt="FreeDeck"
+            style={{
+              width: '40px',
+              height: '40px',
+              borderRadius: '10px',
+              objectFit: 'cover',
+            }}
+          />
+          <div>
+            <div style={{ fontSize: '18px', fontWeight: 800, letterSpacing: '-0.01em' }}>
+              FreeDeck
+            </div>
+            <div style={{ fontSize: '12px', color: '#7FA2C7' }}>
+              {localNetworkInfo?.pcName ? `${localNetworkInfo.pcName} • ` : ''}Port 8080
+            </div>
+          </div>
+        </div>
+
+        {/* Navigation Tabs */}
+        <div
+          style={{
+            display: 'flex',
+            backgroundColor: '#051324',
+            padding: '4px',
+            borderRadius: '10px',
+            border: '1px solid #14365C',
+            gap: '4px',
+          }}
+        >
+          <button
+            onClick={() => setActiveTab('pair')}
+            style={{
+              padding: '8px 18px',
+              borderRadius: '7px',
+              border: 'none',
+              backgroundColor: activeTab === 'pair' ? '#163D66' : 'transparent',
+              color: activeTab === 'pair' ? '#FFFFFF' : '#7FA2C7',
+              fontWeight: 700,
+              fontSize: '13px',
+              cursor: 'pointer',
+            }}
           >
-            Get started
+            Pair Device
+          </button>
+          <button
+            onClick={() => setActiveTab('shortcuts')}
+            style={{
+              padding: '8px 18px',
+              borderRadius: '7px',
+              border: 'none',
+              backgroundColor: activeTab === 'shortcuts' ? '#163D66' : 'transparent',
+              color: activeTab === 'shortcuts' ? '#FFFFFF' : '#7FA2C7',
+              fontWeight: 700,
+              fontSize: '13px',
+              cursor: 'pointer',
+            }}
+          >
+            Deck Studio ({savedShortcuts.length})
           </button>
         </div>
-      ) : !user ? (
-        <div style={{ marginTop: '80px', maxWidth: '420px' }}>
-          <h2 style={{ fontSize: '2.5rem', fontWeight: 800, marginBottom: '20px', color: '#B4CBE5' }}>
-            Verify your identity.
-          </h2>
-          <p style={{ fontFamily: 'system-ui, sans-serif', fontSize: '16px', color: '#88A9CD', lineHeight: '1.6', marginBottom: '40px' }}>
-            Your environment is private. Authenticate to secure your local connection.
-          </p>
-          <button 
-            onClick={login}
-            style={{ padding: '16px 32px', fontSize: '15px', fontWeight: 800, cursor: 'pointer', borderRadius: '8px', border: 'none', backgroundColor: '#B4CBE5', color: '#092B4F', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto', boxShadow: '0 4px 12px rgba(0,0,0,0.1)' }}
+
+        {/* Status & Optional Cloud Sync */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '7px',
+              padding: '6px 12px',
+              borderRadius: '20px',
+              backgroundColor: connectedClients > 0 ? '#0A2E1F' : '#051324',
+              border: `1px solid ${connectedClients > 0 ? '#1DB954' : '#14365C'}`,
+              fontSize: '12px',
+              fontWeight: 700,
+              color: connectedClients > 0 ? '#4ADE80' : '#7FA2C7',
+            }}
           >
-            <svg style={{ width: '18px', height: '18px', marginRight: '12px' }} viewBox="0 0 24 24">
-              <path fill="#092B4F" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
-              <path fill="#092B4F" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
-              <path fill="#092B4F" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"/>
-              <path fill="#092B4F" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/>
-            </svg>
-            Continue with Google
-          </button>
-          {error && <p style={{ color: '#ff6b6b', marginTop: '24px', fontSize: '14px', fontFamily: 'system-ui, sans-serif' }}>{error}</p>}
-        </div>
-      ) : (
-        <div style={{ marginTop: '0px', display: 'flex', flexDirection: 'column', alignItems: 'center', width: '100%', maxWidth: '800px' }}>
-          
-          <div style={{ display: 'flex', gap: '24px', marginBottom: '32px', borderBottom: '2px solid #14406B', width: '100%', justifyContent: 'center' }}>
-            <button 
-              onClick={() => setActiveTab('pair')}
-              style={{ padding: '12px 24px', background: 'none', border: 'none', borderBottom: activeTab === 'pair' ? '3px solid #B4CBE5' : '3px solid transparent', color: activeTab === 'pair' ? '#B4CBE5' : '#5A80A6', fontWeight: 800, fontSize: '15px', cursor: 'pointer', fontFamily: '"Arial Black", sans-serif' }}
-            >
-              PAIR DEVICE
-            </button>
-            <button 
-              onClick={() => setActiveTab('shortcuts')}
-              style={{ padding: '12px 24px', background: 'none', border: 'none', borderBottom: activeTab === 'shortcuts' ? '3px solid #B4CBE5' : '3px solid transparent', color: activeTab === 'shortcuts' ? '#B4CBE5' : '#5A80A6', fontWeight: 800, fontSize: '15px', cursor: 'pointer', fontFamily: '"Arial Black", sans-serif' }}
-            >
-              MY SHORTCUTS
-            </button>
+            <span
+              style={{
+                width: '8px',
+                height: '8px',
+                borderRadius: '50%',
+                backgroundColor: connectedClients > 0 ? '#4ADE80' : '#475569',
+              }}
+            />
+            {connectedClients > 0
+              ? `${connectedClients} Phone Connected`
+              : 'Waiting for Phone'}
           </div>
 
-          {activeTab === 'pair' ? (
-            <div style={{ display: 'flex', width: '100%', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap' }}>
-              {/* Left Column: QR Code */}
-              <div style={{ flex: 1, minWidth: '300px', display: 'flex', flexDirection: 'column', alignItems: 'center', marginBottom: '40px' }}>
-                <p style={{ fontFamily: 'system-ui, sans-serif', fontSize: '13px', color: '#88A9CD', letterSpacing: '0.05em', textTransform: 'uppercase', fontWeight: 600 }}>Authenticated as {user.email}</p>
-                <h2 style={{ fontSize: '2.5rem', fontWeight: 800, marginTop: '20px', color: '#B4CBE5' }}>
-                  Ready to pair.
-                </h2>
-                <p style={{ fontFamily: 'system-ui, sans-serif', fontSize: '16px', color: '#88A9CD', marginBottom: '40px' }}>Scan this code with the FreeDeck app.</p>
-                
-                {localNetworkInfo ? (
-                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
-                    <div style={{ padding: '20px', backgroundColor: '#B4CBE5', borderRadius: '16px', boxShadow: '0 8px 30px rgba(0,0,0,0.2)' }}>
-                      <QRCodeSVG 
-                        value={JSON.stringify({ ip: localNetworkInfo.ip, port: localNetworkInfo.port, secret: localNetworkInfo.secret })} 
-                        size={200}
-                        level="Q"
-                        bgColor="#B4CBE5"
-                        fgColor="#092B4F"
-                      />
-                    </div>
-                    {/* Dev Only helper to copy payload */}
-                    <button
-                      onClick={() => navigator.clipboard.writeText(JSON.stringify({ ip: localNetworkInfo.ip, port: localNetworkInfo.port, secret: localNetworkInfo.secret }))}
-                      style={{ marginTop: '16px', background: 'transparent', border: '1px dashed #14406B', color: '#5A80A6', padding: '6px 12px', borderRadius: '4px', fontSize: '12px', cursor: 'pointer' }}
-                    >
-                      Copy Dev Payload
-                    </button>
+          {!isFirebaseConfigured ? null : user ? (
+            <button
+              onClick={logout}
+              title={`Signed in as ${user.email}`}
+              style={{
+                padding: '6px 12px',
+                borderRadius: '20px',
+                border: '1px solid #14365C',
+                backgroundColor: '#051324',
+                color: '#93C5FD',
+                fontSize: '12px',
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              Cloud: {user.email?.split('@')[0]} (Sign out)
+            </button>
+          ) : (
+            <button
+              onClick={login}
+              style={{
+                padding: '6px 12px',
+                borderRadius: '20px',
+                border: '1px solid #1E4E79',
+                backgroundColor: '#0A2540',
+                color: '#B4CBE5',
+                fontSize: '12px',
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              Sync with Google
+            </button>
+          )}
+        </div>
+      </header>
 
-                    {/* Manual Connection Info */}
-                    <div style={{ marginTop: '14px', textAlign: 'center', backgroundColor: '#051b34', padding: '10px 16px', borderRadius: '8px', border: '1px solid #14406B' }}>
-                      <p style={{ margin: 0, fontSize: '13px', color: '#88A9CD', fontFamily: 'system-ui, sans-serif' }}>
-                        IP: <strong style={{ color: '#B4CBE5' }}>{localNetworkInfo.ip}:{localNetworkInfo.port}</strong>
-                      </p>
-                      <p style={{ margin: '4px 0 0 0', fontSize: '13px', color: '#88A9CD', fontFamily: 'system-ui, sans-serif' }}>
-                        Secret: <code style={{ color: '#B4CBE5', backgroundColor: '#092B4F', padding: '2px 6px', borderRadius: '4px' }}>{localNetworkInfo.secret}</code>
-                      </p>
+      {error ? (
+        <div
+          style={{
+            margin: '12px 28px 0',
+            padding: '10px 14px',
+            borderRadius: '8px',
+            backgroundColor: '#3B1219',
+            border: '1px solid #FF4E45',
+            color: '#FCA5A5',
+            fontSize: '13px',
+          }}
+        >
+          Cloud sync notice: {error}
+        </div>
+      ) : null}
+
+      {/* Main Content */}
+      <main style={{ flex: 1, padding: '28px', maxWidth: '1120px', width: '100%', margin: '0 auto' }}>
+        {activeTab === 'pair' ? (
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))',
+              gap: '24px',
+              alignItems: 'start',
+            }}
+          >
+            {/* Left: QR Pairing Card */}
+            <div
+              style={{
+                backgroundColor: '#09203A',
+                border: '1px solid #14365C',
+                borderRadius: '16px',
+                padding: '28px',
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                textAlign: 'center',
+              }}
+            >
+              <h2 style={{ margin: '0 0 6px', fontSize: '24px', fontWeight: 800 }}>
+                Scan to Pair
+              </h2>
+              <p style={{ margin: '0 0 22px', fontSize: '14px', color: '#7FA2C7', lineHeight: 1.5 }}>
+                Scan once with FreeDeck on your phone. It saves this PC and reconnects automatically next time.
+              </p>
+
+              {localNetworkInfo ? (
+                <>
+                  <div
+                    style={{
+                      padding: '18px',
+                      backgroundColor: '#E2EEFA',
+                      borderRadius: '16px',
+                      boxShadow: '0 10px 30px rgba(0,0,0,0.35)',
+                    }}
+                  >
+                    <QRCodeSVG
+                      value={qrPayload}
+                      size={210}
+                      level="Q"
+                      bgColor="#E2EEFA"
+                      fgColor="#07182B"
+                    />
+                  </div>
+
+                  <div
+                    style={{
+                      marginTop: '18px',
+                      width: '100%',
+                      backgroundColor: '#051324',
+                      border: '1px solid #14365C',
+                      borderRadius: '10px',
+                      padding: '12px 16px',
+                      fontSize: '13px',
+                      color: '#94B3D6',
+                    }}
+                  >
+                    <div style={{ marginBottom: '4px' }}>
+                      Address:{' '}
+                      <strong style={{ color: '#FFFFFF' }}>
+                        {localNetworkInfo.ip}:{localNetworkInfo.port}
+                      </strong>
+                    </div>
+                    <div>
+                      Secret:{' '}
+                      <code
+                        style={{
+                          color: '#38BDF8',
+                          backgroundColor: '#09203A',
+                          padding: '2px 8px',
+                          borderRadius: '4px',
+                        }}
+                      >
+                        {localNetworkInfo.secret}
+                      </code>
                     </div>
                   </div>
-                ) : (
-                  <p style={{ marginTop: '50px', color: '#5A80A6', fontStyle: 'italic', fontFamily: 'system-ui, sans-serif' }}>Generating secure token...</p>
-                )}
 
-                <div style={{ marginTop: '40px', color: '#5A80A6', fontSize: '13px', maxWidth: '320px', lineHeight: '1.5', fontFamily: 'system-ui, sans-serif' }}>
-                  <p>Your network identity is completely obscured.</p>
-                </div>
+                  <div style={{ display: 'flex', gap: '10px', marginTop: '14px' }}>
+                    <button
+                      onClick={() => {
+                        navigator.clipboard.writeText(qrPayload);
+                        setCopiedPayload(true);
+                        setTimeout(() => setCopiedPayload(false), 2000);
+                      }}
+                      style={{
+                        padding: '8px 14px',
+                        borderRadius: '8px',
+                        border: '1px solid #1E4E79',
+                        backgroundColor: '#0A2540',
+                        color: '#E2EEFA',
+                        fontSize: '12px',
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      {copiedPayload ? '✓ Copied JSON' : 'Copy Pairing JSON'}
+                    </button>
+                    <button
+                      onClick={handleRegenerateSecret}
+                      style={{
+                        padding: '8px 14px',
+                        borderRadius: '8px',
+                        border: '1px solid #14365C',
+                        backgroundColor: 'transparent',
+                        color: '#7FA2C7',
+                        fontSize: '12px',
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Rotate Secret
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <p style={{ color: '#7FA2C7', padding: '40px 0' }}>Starting local server...</p>
+              )}
+            </div>
+
+            {/* Right: Seamless Info & Config Importer */}
+            <div
+              style={{
+                backgroundColor: '#09203A',
+                border: '1px solid #14365C',
+                borderRadius: '16px',
+                padding: '28px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '18px',
+              }}
+            >
+              <div>
+                <h3 style={{ margin: '0 0 8px', fontSize: '18px', fontWeight: 800 }}>
+                  Quick Checklist
+                </h3>
+                <ul style={{ margin: 0, paddingLeft: '18px', color: '#94B3D6', fontSize: '13px', lineHeight: 1.7 }}>
+                  <li>Phone and PC are on the same Wi-Fi network.</li>
+                  <li>Any shortcuts you add on your phone or here sync live in both directions.</li>
+                  <li>Closing this window keeps FreeDeck running quietly in the system tray.</li>
+                </ul>
               </div>
 
-              {/* Right Column: Linux Shortcut Importer */}
-              <div style={{ flex: 1, minWidth: '300px', paddingLeft: '40px', borderLeft: '2px solid #14406B', display: 'flex', flexDirection: 'column', alignItems: 'flex-start', textAlign: 'left' }}>
-                <h3 style={{ fontSize: '1.8rem', fontWeight: 800, marginBottom: '16px', color: '#B4CBE5' }}>
-                  Import Config
+              <div style={{ borderTop: '1px solid #14365C', paddingTop: '18px' }}>
+                <h3 style={{ margin: '0 0 6px', fontSize: '16px', fontWeight: 800 }}>
+                  Import sxhkdrc Config
                 </h3>
-                <p style={{ fontFamily: 'system-ui, sans-serif', fontSize: '14px', color: '#88A9CD', marginBottom: '24px', lineHeight: '1.5' }}>
-                  Paste your Linux config (like <code style={{ backgroundColor: '#051b34', padding: '2px 6px', borderRadius: '4px' }}>sxhkdrc</code>) here. FreeDeck will parse it and sync it to your phone immediately.
+                <p style={{ margin: '0 0 12px', fontSize: '13px', color: '#7FA2C7' }}>
+                  Optional: paste Linux keybindings to append them to your deck.
                 </p>
-                
-                <textarea 
+                <textarea
                   value={shortcutText}
                   onChange={(e) => setShortcutText(e.target.value)}
-                  placeholder="super + Return&#10;    alacritty&#10;&#10;super + d&#10;    rofi -show drun"
-                  style={{ width: '100%', height: '220px', padding: '16px', borderRadius: '8px', border: '2px solid #14406B', backgroundColor: '#051b34', color: '#B4CBE5', fontFamily: 'monospace', fontSize: '13px', resize: 'none', marginBottom: '16px', outline: 'none' }}
+                  placeholder={'alt + Tab\n    Switch Window\n\nctrl + shift + t\n    Reopen Tab'}
+                  style={{
+                    width: '100%',
+                    height: '150px',
+                    padding: '12px',
+                    borderRadius: '10px',
+                    border: '1px solid #14365C',
+                    backgroundColor: '#051324',
+                    color: '#E2EEFA',
+                    fontFamily: 'monospace',
+                    fontSize: '13px',
+                    resize: 'vertical',
+                    outline: 'none',
+                  }}
                 />
-                
-                <div style={{ display: 'flex', alignItems: 'center', width: '100%', justifyContent: 'space-between', fontFamily: 'system-ui, sans-serif' }}>
-                  <button 
+                <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginTop: '12px' }}>
+                  <button
                     onClick={handleImport}
                     disabled={!shortcutText.trim()}
-                    style={{ padding: '12px 24px', fontSize: '14px', fontWeight: 800, cursor: shortcutText.trim() ? 'pointer' : 'not-allowed', borderRadius: '8px', border: 'none', backgroundColor: shortcutText.trim() ? '#B4CBE5' : '#14406B', color: shortcutText.trim() ? '#092B4F' : '#5A80A6', transition: 'all 0.2s ease', fontFamily: '"Arial Black", sans-serif' }}
+                    style={{
+                      padding: '10px 18px',
+                      borderRadius: '8px',
+                      border: 'none',
+                      backgroundColor: shortcutText.trim() ? '#38BDF8' : '#14365C',
+                      color: shortcutText.trim() ? '#07182B' : '#7FA2C7',
+                      fontWeight: 800,
+                      fontSize: '13px',
+                      cursor: shortcutText.trim() ? 'pointer' : 'not-allowed',
+                    }}
                   >
-                    Import to Phone
+                    Import Bindings
                   </button>
-                  {importCount > 0 && <span style={{ color: '#4CAF50', fontSize: '14px', fontWeight: 700 }}>✓ Imported {importCount} bindings!</span>}
+                  {importCount > 0 ? (
+                    <span style={{ color: '#4ADE80', fontSize: '13px', fontWeight: 700 }}>
+                      ✓ Added {importCount} shortcuts
+                    </span>
+                  ) : null}
                 </div>
               </div>
             </div>
-          ) : (
-            <div style={{ width: '100%', textAlign: 'left' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px', flexWrap: 'wrap', gap: '12px' }}>
-                <h3 style={{ fontSize: '2rem', fontWeight: 800, color: '#B4CBE5', margin: 0 }}>
-                  My Shortcuts
-                </h3>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                  <button
-                    onClick={handleResetDefaults}
-                    style={{ fontFamily: 'system-ui, sans-serif', fontSize: '13px', color: '#B4CBE5', backgroundColor: '#051b34', border: '1px solid #14406B', padding: '6px 14px', borderRadius: '20px', fontWeight: 700, cursor: 'pointer' }}
-                  >
-                    Load Default Deck
-                  </button>
-                  <span style={{ fontFamily: 'system-ui, sans-serif', fontSize: '14px', color: '#092B4F', backgroundColor: '#B4CBE5', padding: '4px 12px', borderRadius: '20px', fontWeight: 700 }}>
-                    {savedShortcuts.length} total
-                  </span>
-                </div>
+          </div>
+        ) : (
+          <div>
+            {/* Deck Studio Header + Folder Filter Pills */}
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: '12px',
+                marginBottom: '18px',
+              }}
+            >
+              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                {folderList.map((folder) => {
+                  const isActive = selectedFolder === folder;
+                  const theme = folder === 'All' ? { accent: '#38BDF8' } : getFolderAccent(folder);
+                  return (
+                    <button
+                      key={folder}
+                      onClick={() => setSelectedFolder(folder)}
+                      style={{
+                        padding: '7px 14px',
+                        borderRadius: '20px',
+                        border: `1px solid ${isActive ? theme.accent : '#14365C'}`,
+                        backgroundColor: isActive ? '#0F2C4C' : '#09203A',
+                        color: isActive ? '#FFFFFF' : '#7FA2C7',
+                        fontSize: '13px',
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      {folder}
+                    </button>
+                  );
+                })}
               </div>
 
-              <form onSubmit={handleAddShortcut} style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginBottom: '24px', backgroundColor: '#051b34', padding: '16px', borderRadius: '8px', border: '2px solid #14406B', fontFamily: 'system-ui, sans-serif' }}>
-                <input
-                  value={newFolder}
-                  onChange={(e) => setNewFolder(e.target.value)}
-                  placeholder="Folder (e.g. YouTube)"
-                  style={{ flex: '1 1 130px', padding: '10px 12px', borderRadius: '6px', border: '1px solid #14406B', backgroundColor: '#092B4F', color: '#B4CBE5', fontSize: '14px' }}
-                />
-                <input
-                  value={newKeys}
-                  onChange={(e) => setNewKeys(e.target.value)}
-                  placeholder="Keys (e.g. Alt + Tab)"
-                  style={{ flex: '1 1 160px', padding: '10px 12px', borderRadius: '6px', border: '1px solid #14406B', backgroundColor: '#092B4F', color: '#B4CBE5', fontSize: '14px' }}
-                />
-                <input
-                  value={newLabel}
-                  onChange={(e) => setNewLabel(e.target.value)}
-                  placeholder="Button Label (e.g. Switch Window)"
-                  style={{ flex: '1 1 180px', padding: '10px 12px', borderRadius: '6px', border: '1px solid #14406B', backgroundColor: '#092B4F', color: '#B4CBE5', fontSize: '14px' }}
-                />
-                <button
-                  type="submit"
-                  disabled={!newKeys.trim() || !newLabel.trim()}
-                  style={{ padding: '10px 18px', borderRadius: '6px', border: 'none', backgroundColor: newKeys.trim() && newLabel.trim() ? '#B4CBE5' : '#14406B', color: newKeys.trim() && newLabel.trim() ? '#092B4F' : '#5A80A6', fontWeight: 800, cursor: newKeys.trim() && newLabel.trim() ? 'pointer' : 'not-allowed' }}
-                >
-                  + Add
-                </button>
-              </form>
-              
-              {savedShortcuts.length === 0 ? (
-                <div style={{ padding: '40px', textAlign: 'center', backgroundColor: '#051b34', borderRadius: '8px', border: '2px dashed #14406B' }}>
-                  <p style={{ color: '#5A80A6', fontFamily: 'system-ui, sans-serif' }}>No shortcuts found. Click "Load Default Deck" or add one above.</p>
-                </div>
-              ) : (
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: '16px' }}>
-                  {savedShortcuts.map((sc) => (
-                    <div key={sc.id} style={{ backgroundColor: '#051b34', padding: '18px', borderRadius: '8px', border: '2px solid #14406B', boxShadow: '0 4px 12px rgba(0,0,0,0.1)', position: 'relative' }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
-                        <div style={{ fontFamily: 'system-ui, sans-serif', fontSize: '12px', color: '#5A80A6', textTransform: 'uppercase', letterSpacing: '0.05em', fontWeight: 700 }}>
-                          Folder: {sc.folder}
-                        </div>
+              <button
+                onClick={handleResetDefaults}
+                style={{
+                  padding: '8px 14px',
+                  borderRadius: '8px',
+                  border: '1px solid #14365C',
+                  backgroundColor: '#09203A',
+                  color: '#94B3D6',
+                  fontSize: '12px',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                }}
+              >
+                Reset to Default Deck
+              </button>
+            </div>
+
+            {/* Add Shortcut Bar */}
+            <form
+              onSubmit={handleAddShortcut}
+              style={{
+                display: 'flex',
+                gap: '10px',
+                flexWrap: 'wrap',
+                marginBottom: '22px',
+                backgroundColor: '#09203A',
+                padding: '16px',
+                borderRadius: '12px',
+                border: '1px solid #14365C',
+              }}
+            >
+              <input
+                value={newFolder}
+                onChange={(e) => setNewFolder(e.target.value)}
+                placeholder="Folder (e.g. YouTube, Spotify)"
+                style={{
+                  flex: '1 1 150px',
+                  padding: '10px 12px',
+                  borderRadius: '8px',
+                  border: '1px solid #14365C',
+                  backgroundColor: '#051324',
+                  color: '#E2EEFA',
+                  fontSize: '13px',
+                }}
+              />
+              <input
+                value={newKeys}
+                onChange={(e) => setNewKeys(e.target.value)}
+                placeholder="Keys (e.g. Alt + Tab, AudioPlay)"
+                style={{
+                  flex: '1 1 180px',
+                  padding: '10px 12px',
+                  borderRadius: '8px',
+                  border: '1px solid #14365C',
+                  backgroundColor: '#051324',
+                  color: '#E2EEFA',
+                  fontSize: '13px',
+                }}
+              />
+              <input
+                value={newLabel}
+                onChange={(e) => setNewLabel(e.target.value)}
+                placeholder="Button Label (e.g. Switch Window)"
+                style={{
+                  flex: '1 1 180px',
+                  padding: '10px 12px',
+                  borderRadius: '8px',
+                  border: '1px solid #14365C',
+                  backgroundColor: '#051324',
+                  color: '#E2EEFA',
+                  fontSize: '13px',
+                }}
+              />
+              <button
+                type="submit"
+                disabled={!newKeys.trim() || !newLabel.trim()}
+                style={{
+                  padding: '10px 20px',
+                  borderRadius: '8px',
+                  border: 'none',
+                  backgroundColor: newKeys.trim() && newLabel.trim() ? '#38BDF8' : '#14365C',
+                  color: newKeys.trim() && newLabel.trim() ? '#07182B' : '#7FA2C7',
+                  fontWeight: 800,
+                  fontSize: '13px',
+                  cursor: newKeys.trim() && newLabel.trim() ? 'pointer' : 'not-allowed',
+                }}
+              >
+                + Add Button
+              </button>
+            </form>
+
+            {/* Shortcut Grid */}
+            {filteredShortcuts.length === 0 ? (
+              <div
+                style={{
+                  padding: '48px',
+                  textAlign: 'center',
+                  backgroundColor: '#09203A',
+                  borderRadius: '14px',
+                  border: '1px dashed #1E4E79',
+                  color: '#7FA2C7',
+                }}
+              >
+                No shortcuts in this folder yet. Add one above or from your phone.
+              </div>
+            ) : (
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))',
+                  gap: '14px',
+                }}
+              >
+                {filteredShortcuts.map((sc) => {
+                  const theme = getFolderAccent(sc.folder || 'General');
+                  return (
+                    <div
+                      key={sc.id}
+                      style={{
+                        backgroundColor: theme.bg,
+                        padding: '16px',
+                        borderRadius: '12px',
+                        border: `1px solid ${theme.border}`,
+                        borderTop: `4px solid ${theme.accent}`,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        justifyContent: 'space-between',
+                        gap: '12px',
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <span
+                          style={{
+                            fontSize: '11px',
+                            fontWeight: 800,
+                            textTransform: 'uppercase',
+                            letterSpacing: '0.06em',
+                            color: theme.accent,
+                          }}
+                        >
+                          {sc.folder}
+                        </span>
                         <button
                           onClick={() => handleDeleteShortcut(sc.id)}
                           title="Remove shortcut"
-                          style={{ background: 'none', border: 'none', color: '#ff6b6b', cursor: 'pointer', fontSize: '16px', fontWeight: 800, lineHeight: 1 }}
+                          style={{
+                            background: 'none',
+                            border: 'none',
+                            color: '#94A3B8',
+                            cursor: 'pointer',
+                            fontSize: '16px',
+                            lineHeight: 1,
+                          }}
                         >
                           ×
                         </button>
                       </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '14px', flexWrap: 'wrap' }}>
+
+                      <div style={{ fontSize: '16px', fontWeight: 700, color: '#FFFFFF' }}>
+                        {sc.command}
+                      </div>
+
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                         {sc.keys.split('+').map((k, i) => (
                           <React.Fragment key={i}>
-                            <span style={{ backgroundColor: '#B4CBE5', padding: '4px 10px', borderRadius: '6px', fontSize: '13px', fontFamily: 'monospace', color: '#092B4F', fontWeight: 800 }}>
+                            <span
+                              style={{
+                                backgroundColor: 'rgba(0,0,0,0.35)',
+                                border: `1px solid ${theme.border}`,
+                                padding: '3px 8px',
+                                borderRadius: '6px',
+                                fontSize: '12px',
+                                fontFamily: 'monospace',
+                                color: theme.accent,
+                                fontWeight: 700,
+                              }}
+                            >
                               {k.trim()}
                             </span>
-                            {i < sc.keys.split('+').length - 1 && <span style={{ color: '#5A80A6', fontWeight: 800 }}>+</span>}
+                            {i < sc.keys.split('+').length - 1 ? (
+                              <span style={{ color: '#64748B', fontSize: '12px' }}>+</span>
+                            ) : null}
                           </React.Fragment>
                         ))}
                       </div>
-                      <div style={{ fontSize: '14px', color: '#B4CBE5', fontFamily: 'system-ui, sans-serif', fontWeight: 700, backgroundColor: '#092B4F', padding: '10px', borderRadius: '6px', border: '1px solid #14406B' }}>
-                        {sc.command}
-                      </div>
                     </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      )}
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+      </main>
     </div>
-  )
+  );
 }
 
-export default App
+export default App;

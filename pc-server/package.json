@@ -2,14 +2,56 @@
   "name": "pc-server",
   "private": true,
   "type": "module",
-  "version": "0.0.0",
+  "version": "1.0.0",
+  "description": "FreeDeck PC Server for remote shortcut control over local Wi-Fi",
+  "author": "FreeDeck",
   "main": "dist-electron/main.js",
   "scripts": {
     "dev": "node dev.js",
     "start": "node dev.js",
     "build": "tsc -b && vite build",
+    "dist:win": "npm run build && electron-builder --win",
     "lint": "oxlint",
     "preview": "vite preview"
+  },
+  "build": {
+    "appId": "com.freedeck.pcserver",
+    "productName": "FreeDeck",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "package.json"
+    ],
+    "asarUnpack": [
+      "**/node_modules/@nut-tree-fork/**"
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "include": "build/installer.nsh"
+    }
   },
   "dependencies": {
     "@nut-tree-fork/nut-js": "^4.2.6",
@@ -27,6 +69,7 @@
     "@vitejs/plugin-react": "^6.1.1",
     "cross-env": "^10.1.0",
     "electron": "^44.5.0",
+    "electron-builder": "^26.18.0",
     "oxlint": "^1.81.0",
     "typescript": "~6.0.2",
     "vite": "^8.3.0",

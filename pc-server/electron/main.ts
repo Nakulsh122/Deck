@@ -1,5 +1,8 @@
-import { app, BrowserWindow, Tray, Menu, ipcMain, nativeImage } from 'electron';
+import { app, BrowserWindow, Tray, Menu, ipcMain } from 'electron';
 import path from 'path';
+import fs from 'fs';
+import http from 'http';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { keyboard, Key } from '@nut-tree-fork/nut-js';
@@ -15,19 +18,95 @@ const isDev = process.env.VITE_DEV_SERVER_URL !== undefined;
 
 let mainWindow: Electron.BrowserWindow | null = null;
 let tray: Electron.Tray | null = null;
+let httpServer: http.Server | null = null;
+let uiServer: http.Server | null = null;
+let uiPort: number | null = null;
 let wss: WebSocketServer | null = null;
 let expectedSecret: string | null = null;
-let pairingInfo: { ip: string; port: number; secret: string } | null = null;
+let pairingInfo: { ip: string; port: number; secret: string; pcName: string } | null = null;
 
-function ensurePairingInfo() {
-  if (!pairingInfo) {
-    const ip = getLocalIp();
-    const port = 8080;
-    const secret = Math.random().toString(36).substring(2, 15);
-    expectedSecret = secret;
-    pairingInfo = { ip, port, secret };
+function resolveAssetPath(filename: string): string {
+  const candidates = [
+    path.join(__dirname, '../dist', filename),
+    path.join(__dirname, '../public', filename),
+    path.join(process.resourcesPath || '', filename),
+  ];
+  for (const candidate of candidates) {
+    if (candidate && fs.existsSync(candidate)) return candidate;
   }
+  return candidates[1];
+}
+
+function getPairingFilePath(): string {
+  return path.join(app.getPath('userData'), 'pairing.json');
+}
+
+function getShortcutsFilePath(): string {
+  return path.join(app.getPath('userData'), 'shortcuts.json');
+}
+
+function loadSavedSecret(): string | null {
+  try {
+    const file = getPairingFilePath();
+    if (fs.existsSync(file)) {
+      const data = JSON.parse(fs.readFileSync(file, 'utf-8'));
+      if (typeof data?.secret === 'string' && data.secret.length >= 6) {
+        return data.secret;
+      }
+    }
+  } catch (err) {
+    console.error('Failed to read saved pairing secret:', err);
+  }
+  return null;
+}
+
+function saveSecret(secret: string) {
+  try {
+    fs.mkdirSync(app.getPath('userData'), { recursive: true });
+    fs.writeFileSync(getPairingFilePath(), JSON.stringify({ secret }, null, 2));
+  } catch (err) {
+    console.error('Failed to persist pairing secret:', err);
+  }
+}
+
+function generateSecret(): string {
+  return crypto.randomBytes(6).toString('hex');
+}
+
+function ensurePairingInfo(forceNewSecret = false) {
+  const ip = getLocalIp();
+  const port = 8080;
+  const pcName = os.hostname();
+  let secret = forceNewSecret ? null : (pairingInfo?.secret || loadSavedSecret());
+  if (!secret) {
+    secret = generateSecret();
+    saveSecret(secret);
+  }
+  expectedSecret = secret;
+  pairingInfo = { ip, port, secret, pcName };
   return pairingInfo;
+}
+
+function loadSavedShortcuts(): Shortcut[] {
+  try {
+    const file = getShortcutsFilePath();
+    if (fs.existsSync(file)) {
+      const data = JSON.parse(fs.readFileSync(file, 'utf-8'));
+      if (Array.isArray(data)) return data;
+    }
+  } catch (err) {
+    console.error('Failed to load local shortcuts:', err);
+  }
+  return [...DEFAULT_SHORTCUTS];
+}
+
+function saveLocalShortcuts(list: Shortcut[]) {
+  try {
+    fs.mkdirSync(app.getPath('userData'), { recursive: true });
+    fs.writeFileSync(getShortcutsFilePath(), JSON.stringify(list, null, 2));
+  } catch (err) {
+    console.error('Failed to persist local shortcuts:', err);
+  }
 }
 
 function getLocalIp(): string {
@@ -56,13 +135,79 @@ function getLocalIp(): string {
   return candidates[0]?.address || '127.0.0.1';
 }
 
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.ico': 'image/x-icon',
+  '.json': 'application/json; charset=utf-8',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+};
+
+function startLocalUiServer(): Promise<number> {
+  if (uiPort !== null) return Promise.resolve(uiPort);
+
+  const distDir = path.resolve(__dirname, '../dist');
+  const serveOnPort = (port: number) =>
+    new Promise<number>((resolve, reject) => {
+      const server = http.createServer((req, res) => {
+        const rawUrl = (req.url || '/').split('?')[0];
+        const relPath = rawUrl === '/' ? 'index.html' : rawUrl.replace(/^\/+/, '');
+        let filePath = path.resolve(distDir, relPath);
+        if (!filePath.startsWith(distDir)) {
+          res.writeHead(403);
+          res.end('Forbidden');
+          return;
+        }
+        if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+          filePath = path.join(distDir, 'index.html');
+        }
+        const ext = path.extname(filePath).toLowerCase();
+        const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+        fs.readFile(filePath, (err, content) => {
+          if (err) {
+            res.writeHead(500);
+            res.end('Failed to load UI');
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': contentType });
+          res.end(content);
+        });
+      });
+
+      server.once('error', (err: NodeJS.ErrnoException) => {
+        reject(err);
+      });
+
+      server.listen(port, 'localhost', () => {
+        const addr = server.address();
+        const assignedPort = typeof addr === 'object' && addr ? addr.port : port;
+        uiServer = server;
+        uiPort = assignedPort;
+        console.log(`[FreeDeck] Packaged UI served on http://localhost:${assignedPort}`);
+        resolve(assignedPort);
+      });
+    });
+
+  return serveOnPort(47832).catch(() => serveOnPort(0));
+}
+
 function createWindow() {
+  const iconPath = resolveAssetPath('tray_icon.png');
   mainWindow = new BrowserWindow({
-    icon: path.join(__dirname, '../public/tray_icon.jpg'),
-    title: 'Free Deck',
+    icon: iconPath,
+    title: 'FreeDeck',
     autoHideMenuBar: true,
     width: 1200,
-    height: 900,
+    height: 860,
+    minWidth: 920,
+    minHeight: 680,
     show: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload.mjs'),
@@ -73,6 +218,8 @@ function createWindow() {
 
   if (isDev) {
     mainWindow.loadURL(process.env.VITE_DEV_SERVER_URL!);
+  } else if (uiPort !== null) {
+    mainWindow.loadURL(`http://localhost:${uiPort}`);
   } else {
     mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
   }
@@ -89,6 +236,8 @@ function createWindow() {
   mainWindow.webContents.on('did-finish-load', () => {
     const info = ensurePairingInfo();
     mainWindow?.webContents.send('pairing-info', info);
+    mainWindow?.webContents.send('shortcuts-updated', currentShortcuts);
+    mainWindow?.webContents.send('clients-changed', authenticatedClients.size);
   });
 
   mainWindow.on('close', (event) => {
@@ -101,6 +250,28 @@ function createWindow() {
 
 let currentShortcuts: Shortcut[] = [...DEFAULT_SHORTCUTS];
 const authenticatedClients = new Set<WebSocket>();
+
+function broadcastShortcuts() {
+  const payload = JSON.stringify({ type: 'SHORTCUTS', shortcuts: currentShortcuts });
+  for (const client of authenticatedClients) {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(payload);
+    }
+  }
+}
+
+function notifyClientCount() {
+  mainWindow?.webContents.send('clients-changed', authenticatedClients.size);
+}
+
+function updateShortcuts(list: Shortcut[], notifyRenderer: boolean) {
+  currentShortcuts = list;
+  saveLocalShortcuts(currentShortcuts);
+  broadcastShortcuts();
+  if (notifyRenderer) {
+    mainWindow?.webContents.send('shortcuts-updated', currentShortcuts);
+  }
+}
 
 const KEY_ALIAS_MAP: Record<string, Key> = {
   alt: Key.LeftAlt,
@@ -259,32 +430,51 @@ ipcMain.handle('get-pairing-info', () => {
   return ensurePairingInfo();
 });
 
+ipcMain.handle('regenerate-secret', () => {
+  const info = ensurePairingInfo(true);
+  for (const client of authenticatedClients) {
+    try {
+      client.close(4001, 'Pairing secret regenerated');
+    } catch {
+      // ignore
+    }
+  }
+  authenticatedClients.clear();
+  notifyClientCount();
+  mainWindow?.webContents.send('pairing-info', info);
+  return info;
+});
+
+ipcMain.handle('get-shortcuts', () => {
+  return currentShortcuts;
+});
+
+ipcMain.handle('get-client-count', () => {
+  return authenticatedClients.size;
+});
+
 ipcMain.on('set-uid', (event, secret) => {
   expectedSecret = secret;
 });
 
 ipcMain.on('sync-shortcuts', (event, list) => {
-  currentShortcuts = Array.isArray(list) && list.length > 0 ? list : [...DEFAULT_SHORTCUTS];
-  const payload = JSON.stringify({ type: 'SHORTCUTS', shortcuts: currentShortcuts });
-  for (const client of authenticatedClients) {
-    if (client.readyState === WebSocket.OPEN) {
-      client.send(payload);
-    }
+  if (Array.isArray(list)) {
+    updateShortcuts(list, false);
   }
 });
 
 function setupTray() {
-  tray = new Tray(path.join(__dirname, '../public/tray_icon.jpg'));
+  tray = new Tray(resolveAssetPath('tray_icon.png'));
   
   const contextMenu = Menu.buildFromTemplate([
-    { label: 'Show App', click: () => mainWindow?.show() },
+    { label: 'Show FreeDeck', click: () => mainWindow?.show() },
     { label: 'Quit', click: () => {
       app.isQuitting = true;
       app.quit();
     }}
   ]);
   
-  tray.setToolTip('Deck PC Server');
+  tray.setToolTip('FreeDeck PC Server');
   tray.setContextMenu(contextMenu);
   
   tray.on('click', () => {
@@ -293,7 +483,17 @@ function setupTray() {
 }
 
 function setupWebSocket() {
-  wss = new WebSocketServer({ port: 8080 });
+  httpServer = http.createServer((req, res) => {
+    if (req.url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, app: 'FreeDeck', pcName: os.hostname(), port: 8080 }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('FreeDeck PC Server is running on port 8080.');
+  });
+
+  wss = new WebSocketServer({ server: httpServer });
   
   wss.on('connection', (ws, req) => {
     const clientIp = req.socket.remoteAddress;
@@ -308,11 +508,12 @@ function setupWebSocket() {
           if (cmd.type === 'AUTH' && expectedSecret && cmd.secret === expectedSecret) {
             authenticated = true;
             authenticatedClients.add(ws);
+            notifyClientCount();
             console.log(`[WebSocket] Client ${clientIp} authenticated securely!`);
-            ws.send(JSON.stringify({ type: 'AUTH_SUCCESS' }));
+            ws.send(JSON.stringify({ type: 'AUTH_SUCCESS', pcName: os.hostname() }));
           } else {
             console.log(`[WebSocket] Client ${clientIp} authentication failed. Closing connection.`);
-            ws.close();
+            ws.close(4003, 'Invalid pairing secret');
           }
           return;
         }
@@ -320,6 +521,28 @@ function setupWebSocket() {
         if (cmd.type === 'GET_SHORTCUTS') {
           console.log(`[WebSocket] Sending ${currentShortcuts.length} shortcuts to client.`);
           ws.send(JSON.stringify({ type: 'SHORTCUTS', shortcuts: currentShortcuts }));
+        } else if (cmd.type === 'ADD_SHORTCUT') {
+          const folder = String(cmd.folder || 'General').trim() || 'General';
+          const keys = String(cmd.keys || '').trim();
+          const command = String(cmd.command || '').trim();
+          if (!keys || !command) {
+            ws.send(JSON.stringify({ type: 'SHORTCUT_ERROR', error: 'Keys and label are required.' }));
+            return;
+          }
+          const created: Shortcut = {
+            id: `mob-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            folder,
+            keys,
+            command,
+          };
+          console.log('[WebSocket] Added shortcut from phone:', created);
+          updateShortcuts([created, ...currentShortcuts], true);
+        } else if (cmd.type === 'DELETE_SHORTCUT') {
+          const targetId = String(cmd.id || '');
+          if (targetId) {
+            console.log('[WebSocket] Deleted shortcut from phone:', targetId);
+            updateShortcuts(currentShortcuts.filter((s) => s.id !== targetId), true);
+          }
         } else if (cmd.type === 'KEY_PRESS') {
           console.log('[WebSocket] Executing shortcut:', cmd.keys, cmd.command);
           try {
@@ -349,9 +572,15 @@ function setupWebSocket() {
     });
 
     ws.on('close', () => {
-      authenticatedClients.delete(ws);
+      if (authenticatedClients.delete(ws)) {
+        notifyClientCount();
+      }
       console.log(`[WebSocket] Client ${clientIp} disconnected.`);
     });
+  });
+
+  httpServer.listen(8080, '0.0.0.0', () => {
+    console.log('[FreeDeck] Server listening on 0.0.0.0:8080');
   });
 }
 
@@ -371,14 +600,27 @@ if (!gotTheLock) {
     e.preventDefault();
   });
 
-  app.whenReady().then(() => {
-    app.setLoginItemSettings({
-      openAtLogin: true,
-      path: app.getPath('exe')
-    });
+  app.whenReady().then(async () => {
+    currentShortcuts = loadSavedShortcuts();
+    if (!isDev) {
+      app.setLoginItemSettings({
+        openAtLogin: true,
+        path: app.getPath('exe')
+      });
+      try {
+        await startLocalUiServer();
+      } catch (err) {
+        console.error('Failed to start local UI server:', err);
+      }
+    }
     createWindow();
     try { setupTray(); } catch(e) { console.error('Tray setup failed', e); }
     setupWebSocket();
+  });
+
+  app.on('will-quit', () => {
+    uiServer?.close();
+    httpServer?.close();
   });
 }
 

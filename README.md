@@ -1,43 +1,63 @@
-# Deck: Remote PC Controller
+# FreeDeck — Remote PC Shortcut Deck
 
-Deck is a secure, low-latency mobile application and companion PC server that allows you to remotely control your computer. It features a virtual joystick for mouse control and highly customizable shortcut folders.
-
-## Architecture
-
-The system consists of two parts:
-1. **PC Server (Host):** An Electron + React application running in the system tray. It hosts a local WebSocket server to receive commands and uses `@nut-tree-fork/nut-js` to simulate keyboard and mouse events.
-2. **Mobile Client (Controller):** A React Native application that connects to the PC over local Wi-Fi.
-
-### Security & Pairing
-To ensure absolute security on the local network, the pairing process does **not** expose the PC's IP address.
-1. The user logs into the same Google Account via Firebase on both the PC and the Phone.
-2. The PC securely uploads its IP, Port, and a temporary `session_secret` to Firebase Firestore under the user's private document.
-3. The PC displays a QR code containing only a random `sessionId` and the user's `uid`.
-4. The Phone scans the QR code, verifies the `uid`, downloads the connection info from Firestore, and connects to the PC using the `session_secret`.
+FreeDeck turns your Android phone into a low-latency, folder-themed shortcut deck for your Windows PC over local Wi-Fi.
 
 ---
 
-## Development Journey & Troubleshooting
+## Download (GitHub Releases)
 
-During the development of **Phase 1 (The PC Server)**, we encountered and resolved several technical challenges:
+Download both apps directly from the **[Releases](https://github.com/Nakulsh122/Deck/releases)** page:
 
-### 1. Electron & Vite ESM Compatibility
-*   **Error:** `SyntaxError: The requested module 'electron' does not provide an export named 'BrowserWindow'`
-*   **Cause:** Vite's React TS template sets `"type": "module"` in `package.json`, forcing all `.js` files to be treated as ES Modules. However, the Electron binary uses CommonJS internally for its built-in modules, causing import failures.
-*   **Solution:** We removed `"type": "module"` from `package.json` to allow the Electron main process (`main.ts`) to be properly compiled and executed as a CommonJS module by `vite-plugin-electron`.
-
-### 2. Electron Binary Path Resolution
-*   **Error:** The server crashed with `TypeError: Cannot read properties of undefined (reading 'requestSingleInstanceLock')` and outputted `Node.js v24.x`.
-*   **Cause:** A global environment variable `ELECTRON_RUN_AS_NODE=1` was set on the system. This variable forces the Electron executable to run as a standard Node.js process instead of the Electron runtime, which strips out all Electron-specific APIs (like `app`, `BrowserWindow`).
-*   **Solution:** We created a `dev.js` script that explicitly deletes `process.env.ELECTRON_RUN_AS_NODE` before spawning the Vite dev server, ensuring Electron boots correctly.
-
-### 3. TypeScript Type Imports in Vite
-*   **Error:** `Uncaught SyntaxError: The requested module '...firebase_auth.js' does not provide an export named 'User'`
-*   **Cause:** We imported the `User` interface from `firebase/auth` alongside standard functions. Vite's fast refresh bundler (esbuild) attempted to import it as a runtime JavaScript object, which doesn't exist.
-*   **Solution:** We separated the type import using the `type` keyword: `import type { User } from 'firebase/auth'`, allowing the bundler to safely strip it out during compilation.
+1. **PC Server (Windows):**
+   * `FreeDeck Setup x.x.x.exe` — Windows installer (automatically configures the port `8080` firewall rule and system tray).
+   * `FreeDeck x.x.x.exe` — Portable standalone executable (no install required).
+2. **Mobile App (Android):**
+   * `FreeDeck-Android.apk` — Install on your Android phone (enable *Install unknown apps* if prompted).
 
 ---
 
-## Future Features Planned
-*   **Linux/Custom Shortcut Parsing:** A feature to upload configuration files (e.g., Linux keybindings) directly into the app. The app will parse these files, extract the shortcuts, and sync them to the mobile device.
-*   **Shortcut File System:** An intuitive folder-based organization system on the mobile app to sort and manage different shortcut profiles (e.g., "System", "Media", "Gaming").
+## Quick Start
+
+1. Launch **FreeDeck** on your Windows PC. It opens directly on the **Pair Device** tab with a QR code and runs in the system tray.
+2. Open **FreeDeck** on your Android phone (connected to the same Wi-Fi network) and tap **Pair with PC**.
+3. Scan the QR code shown on your PC (or switch to **Manual IP** to enter the IP, port `8080`, and secret).
+4. **Seamless Auto-Reconnect:** Your phone remembers the paired PC and automatically reconnects when you reopen the app.
+
+---
+
+## Features
+
+* **Themed Folder Box Layout:** Ready-to-use **System** (`Alt + Tab` window switcher, browser tab navigation, Show Desktop), **YouTube**, **Spotify**, and **Media** folders out of the box.
+* **One-Tap Execution:** Tap any tile on your phone to execute keyboard shortcuts and media controls instantly on your PC via `@nut-tree-fork/nut-js`.
+* **Add Folders & Shortcuts Anywhere:** Create new custom folders and button combos directly from the mobile app (`+ New`) or the PC **Deck Studio** tab—changes sync live in both directions and persist locally on the PC.
+* **Optional Cloud Sync:** Optionally sign in with Google on the PC app to back up your shortcut layout to Firebase Firestore.
+
+---
+
+## Development
+
+### PC Server (`pc-server/`)
+```powershell
+cd pc-server
+npm install
+npm run dev       # Run Electron + Vite in dev mode
+npm run dist:win  # Build Windows NSIS installer & portable .exe into pc-server/release/
+```
+
+### Mobile App (`mobile-app/`)
+```powershell
+cd mobile-app
+npm install
+npx expo start    # Run in Expo Go (SDK 58)
+```
+
+---
+
+## Publishing a Release to GitHub
+
+The workflow in [release.yml](.github/workflows/release.yml) automatically builds the Windows installer, Windows portable `.exe`, and Android APK and attaches all three to a GitHub Release whenever you push a version tag (or trigger it manually from **Actions → Build & Publish FreeDeck Release**):
+
+```powershell
+git tag v1.0.0
+git push origin v1.0.0
+```

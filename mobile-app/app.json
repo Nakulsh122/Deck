@@ -5,6 +5,11 @@
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
+    "splash": {
+      "image": "./assets/splash-icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#07182B"
+    },
     "userInterfaceStyle": "dark",
     "ios": {
       "supportsTablet": true
@@ -20,7 +25,6 @@
         "android.permission.CAMERA",
         "android.permission.INTERNET"
       ],
-      "usesCleartextTraffic": true,
       "predictiveBackGestureEnabled": false,
       "package": "com.nakulsh122steam.mobileapp"
     },
@@ -31,7 +35,8 @@
           "cameraPermission": "Allow Free Deck to access the camera to scan the PC pairing QR code."
         }
       ],
-      "expo-status-bar"
+      "expo-status-bar",
+      "./plugins/withCleartextTraffic"
     ],
     "web": {
       "favicon": "./assets/favicon.png"
