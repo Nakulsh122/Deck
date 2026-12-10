@@ -20,6 +20,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   regenerateSecret: () => ipcRenderer.invoke('regenerate-secret'),
   getShortcuts: () => ipcRenderer.invoke('get-shortcuts'),
   getClientCount: () => ipcRenderer.invoke('get-client-count'),
+  consumePendingCloudSync: () => ipcRenderer.invoke('consume-pending-cloud-sync'),
   setUid: (uid: string) => ipcRenderer.send('set-uid', uid),
   syncShortcuts: (list: any[]) => ipcRenderer.send('sync-shortcuts', list),
 });

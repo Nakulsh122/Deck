@@ -32,12 +32,12 @@ Each GitHub Release includes two assets:
 ## 3. Copy-Paste GitHub Release Notes
 
 ```markdown
-## FreeDeck v1.0.1
+## FreeDeck v1.0.2
 
 Control your Windows PC with one tap from your Android phone over local Wi-Fi — a zero-cost, wireless replacement for hardware Stream Decks.
 
 ### Downloads
-* **Windows Installer:** `FreeDeck Setup 1.0.1.exe` (automatically opens TCP port `8080` in Windows Firewall)
+* **Windows Installer:** `FreeDeck Setup 1.0.2.exe` (automatically opens TCP port `8080` in Windows Firewall)
 * **Android App:** `FreeDeck-Android.apk` (install on Android; allow *Install unknown apps* if prompted)
 
 ### Features
@@ -48,7 +48,7 @@ Control your Windows PC with one tap from your Android phone over local Wi-Fi �
 * **Optional Google Cloud Sync:** Sign in with Google on the PC app to back up and restore your shortcuts across devices.
 
 ### Quick Setup
-1. Run `FreeDeck Setup 1.0.1.exe` on your Windows PC.
+1. Run `FreeDeck Setup 1.0.2.exe` on your Windows PC.
 2. Install `FreeDeck-Android.apk` on your Android phone (same Wi-Fi as your PC).
 3. Open FreeDeck on your phone → **Pair with PC** → scan the QR code on your PC screen.
 ```

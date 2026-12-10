@@ -1,11 +1,11 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
-import { auth, db, googleProvider, isFirebaseConfigured } from './firebase';
-import { signInWithPopup, signOut } from 'firebase/auth';
 import type { User } from 'firebase/auth';
-import { doc, setDoc, onSnapshot } from 'firebase/firestore';
+import { isFirebaseConfigured, loadFirebaseServices, type FirebaseServices } from './firebase';
 import type { Shortcut } from './utils/parser';
 import { DEFAULT_SHORTCUTS } from './utils/presets';
+
+const CLOUD_ENABLED_KEY = 'freedeck_cloud_enabled';
 
 interface PairingInfo {
   ip: string;
@@ -33,6 +33,7 @@ function getFolderAccent(folder: string): { accent: string; bg: string; border: 
 
 function App() {
   const [user, setUser] = useState<User | null>(null);
+  const firebaseRef = useRef<FirebaseServices | null>(null);
   const [localNetworkInfo, setLocalNetworkInfo] = useState<PairingInfo | null>(null);
   const [connectedClients, setConnectedClients] = useState(0);
   const [error, setError] = useState('');
@@ -60,9 +61,10 @@ function App() {
       unsubShortcuts = api.onShortcutsUpdated?.((list: Shortcut[]) => {
         if (Array.isArray(list)) {
           setSavedShortcuts(list);
-          if (auth?.currentUser && db) {
-            const shortcutsRef = doc(db, 'users', auth.currentUser.uid, 'config', 'shortcuts');
-            setDoc(shortcutsRef, { list }).catch(() => {});
+          const fb = firebaseRef.current;
+          if (fb?.auth.currentUser) {
+            const shortcutsRef = fb.doc(fb.db, 'users', fb.auth.currentUser.uid, 'config', 'shortcuts');
+            fb.setDoc(shortcutsRef, { list }).catch(() => {});
           }
         }
       });
@@ -83,14 +85,19 @@ function App() {
       setLocalNetworkInfo({ ip: '192.168.1.100', port: 8080, secret: 'devsecret', pcName: 'Web Preview' });
     }
 
-    const unsubscribe = auth
-      ? auth.onAuthStateChanged((u) => {
+    let unsubscribeAuth: (() => void) | undefined;
+    if (isFirebaseConfigured && localStorage.getItem(CLOUD_ENABLED_KEY) === '1') {
+      loadFirebaseServices().then((fb) => {
+        if (!fb) return;
+        firebaseRef.current = fb;
+        unsubscribeAuth = fb.auth.onAuthStateChanged((u) => {
           setUser(u);
-        })
-      : () => {};
+        });
+      });
+    }
 
     return () => {
-      unsubscribe();
+      unsubscribeAuth?.();
       unsubPairing?.();
       unsubShortcuts?.();
       unsubClients?.();
@@ -98,22 +105,45 @@ function App() {
   }, []);
 
   useEffect(() => {
-    if (!user || !db) return;
-    const shortcutsRef = doc(db, 'users', user.uid, 'config', 'shortcuts');
-    const unsub = onSnapshot(shortcutsRef, (docSnap) => {
-      if (docSnap.exists() && Array.isArray(docSnap.data().list) && docSnap.data().list.length > 0) {
-        const list = docSnap.data().list as Shortcut[];
-        setSavedShortcuts(list);
-        (window as any).electronAPI?.syncShortcuts?.(list);
-      } else {
-        (window as any).electronAPI?.getShortcuts?.().then((localList: Shortcut[]) => {
-          const initial = Array.isArray(localList) && localList.length > 0 ? localList : DEFAULT_SHORTCUTS;
-          setSavedShortcuts(initial);
-          setDoc(shortcutsRef, { list: initial }).catch(() => {});
-        });
+    const fb = firebaseRef.current;
+    if (!user || !fb) return;
+    let cancelled = false;
+    let unsubSnapshot: (() => void) | undefined;
+
+    const initCloudSync = async () => {
+      const api = (window as any).electronAPI;
+      const shortcutsRef = fb.doc(fb.db, 'users', user.uid, 'config', 'shortcuts');
+      const hadPendingPhoneChanges = await api?.consumePendingCloudSync?.();
+
+      if (hadPendingPhoneChanges) {
+        const localList: Shortcut[] = (await api?.getShortcuts?.()) || [];
+        if (!cancelled && Array.isArray(localList) && localList.length > 0) {
+          setSavedShortcuts(localList);
+          await fb.setDoc(shortcutsRef, { list: localList }).catch(() => {});
+        }
       }
-    });
-    return () => unsub();
+
+      if (cancelled) return;
+      unsubSnapshot = fb.onSnapshot(shortcutsRef, (docSnap) => {
+        if (docSnap.exists() && Array.isArray(docSnap.data().list) && docSnap.data().list.length > 0) {
+          const list = docSnap.data().list as Shortcut[];
+          setSavedShortcuts(list);
+          api?.syncShortcuts?.(list);
+        } else {
+          api?.getShortcuts?.().then((localList: Shortcut[]) => {
+            const initial = Array.isArray(localList) && localList.length > 0 ? localList : DEFAULT_SHORTCUTS;
+            setSavedShortcuts(initial);
+            fb.setDoc(shortcutsRef, { list: initial }).catch(() => {});
+          });
+        }
+      });
+    };
+
+    void initCloudSync();
+    return () => {
+      cancelled = true;
+      unsubSnapshot?.();
+    };
   }, [user]);
 
   const folderList = useMemo(() => {
@@ -129,24 +159,39 @@ function App() {
   const persistShortcuts = async (list: Shortcut[]) => {
     setSavedShortcuts(list);
     (window as any).electronAPI?.syncShortcuts?.(list);
-    if (user && db) {
-      const shortcutsRef = doc(db, 'users', user.uid, 'config', 'shortcuts');
-      await setDoc(shortcutsRef, { list });
+    const fb = firebaseRef.current;
+    if (user && fb) {
+      const shortcutsRef = fb.doc(fb.db, 'users', user.uid, 'config', 'shortcuts');
+      await fb.setDoc(shortcutsRef, { list });
     }
   };
 
-  const login = () => {
-    if (!auth) return;
+  const login = async () => {
+    if (!isFirebaseConfigured) return;
     setError('');
-    signInWithPopup(auth, googleProvider).catch((err) => {
+    try {
+      const fb = firebaseRef.current || (await loadFirebaseServices());
+      if (!fb) return;
+      firebaseRef.current = fb;
+      localStorage.setItem(CLOUD_ENABLED_KEY, '1');
+      const cred = await fb.signInWithPopup(fb.auth, fb.googleProvider);
+      setUser(cred.user);
+    } catch (err: any) {
       console.error(err);
-      setError(err.message);
-    });
+      setError(err?.message || 'Google sign-in failed');
+    }
   };
 
   const logout = () => {
-    if (!auth) return;
-    signOut(auth).catch((err) => console.error(err));
+    const fb = firebaseRef.current;
+    localStorage.removeItem(CLOUD_ENABLED_KEY);
+    if (!fb) {
+      setUser(null);
+      return;
+    }
+    fb.signOut(fb.auth)
+      .then(() => setUser(null))
+      .catch((err) => console.error(err));
   };
 
   const handleRegenerateSecret = async () => {

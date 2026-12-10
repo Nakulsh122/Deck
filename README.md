@@ -24,7 +24,7 @@ Built out of the everyday hassle of having to get up just to switch windows, fli
 
 Download the latest release from **[GitHub Releases](https://github.com/Nakulsh122/Deck/releases)**:
 
-1. **Windows PC:** Download and run **`FreeDeck Setup 1.0.1.exe`** (automatically opens TCP port `8080` in Windows Defender Firewall).
+1. **Windows PC:** Download and run **`FreeDeck Setup 1.0.2.exe`** (automatically opens TCP port `8080` in Windows Defender Firewall).
 2. **Android Phone:** Download and install **`FreeDeck-Android.apk`** (allow *Install unknown apps* if prompted).
 3. **One-Time Pair:**
    * Connect your phone and PC to the same Wi-Fi network.

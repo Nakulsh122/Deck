@@ -5,12 +5,12 @@ import http from 'http';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
-import { keyboard, Key } from '@nut-tree-fork/nut-js';
+import type { Key } from '@nut-tree-fork/nut-js';
 import os from 'os';
 import { DEFAULT_SHORTCUTS } from '../src/utils/presets';
 import type { Shortcut } from '../src/utils/parser';
 
-keyboard.config.autoDelayMs = 40;
+app.disableHardwareAcceleration();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -198,21 +198,37 @@ function startLocalUiServer(): Promise<number> {
   return serveOnPort(47832).catch(() => serveOnPort(0));
 }
 
-function createWindow() {
+async function openMainWindow() {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+    return;
+  }
+
+  if (!isDev && uiPort === null) {
+    try {
+      await startLocalUiServer();
+    } catch (err) {
+      console.error('Failed to start local UI server:', err);
+    }
+  }
+
   const iconPath = resolveAssetPath('tray_icon.png');
   mainWindow = new BrowserWindow({
     icon: iconPath,
     title: 'FreeDeck',
     autoHideMenuBar: true,
-    width: 1200,
-    height: 860,
-    minWidth: 920,
-    minHeight: 680,
+    width: 1120,
+    height: 820,
+    minWidth: 900,
+    minHeight: 640,
     show: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload.mjs'),
       nodeIntegration: false,
       contextIsolation: true,
+      backgroundThrottling: true,
     },
   });
 
@@ -229,7 +245,6 @@ function createWindow() {
   mainWindow.on('ready-to-show', () => {
     mainWindow?.show();
     const info = ensurePairingInfo();
-    // Send raw IP/Port/Secret to React UI
     mainWindow?.webContents.send('pairing-info', info);
   });
 
@@ -240,16 +255,30 @@ function createWindow() {
     mainWindow?.webContents.send('clients-changed', authenticatedClients.size);
   });
 
-  mainWindow.on('close', (event) => {
-    if (!app.isQuitting) {
-      event.preventDefault();
-      mainWindow?.hide();
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+    if (uiServer) {
+      uiServer.close();
+      uiServer = null;
+      uiPort = null;
     }
   });
 }
 
 let currentShortcuts: Shortcut[] = [...DEFAULT_SHORTCUTS];
+let pendingCloudSync = false;
 const authenticatedClients = new Set<WebSocket>();
+let nutModulePromise: Promise<typeof import('@nut-tree-fork/nut-js')> | null = null;
+
+function getNutModule() {
+  if (!nutModulePromise) {
+    nutModulePromise = import('@nut-tree-fork/nut-js').then((mod) => {
+      mod.keyboard.config.autoDelayMs = 40;
+      return mod;
+    });
+  }
+  return nutModulePromise;
+}
 
 function broadcastShortcuts() {
   const payload = JSON.stringify({ type: 'SHORTCUTS', shortcuts: currentShortcuts });
@@ -269,104 +298,108 @@ function updateShortcuts(list: Shortcut[], notifyRenderer: boolean) {
   saveLocalShortcuts(currentShortcuts);
   broadcastShortcuts();
   if (notifyRenderer) {
-    mainWindow?.webContents.send('shortcuts-updated', currentShortcuts);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('shortcuts-updated', currentShortcuts);
+    } else {
+      pendingCloudSync = true;
+    }
   }
 }
 
-const KEY_ALIAS_MAP: Record<string, Key> = {
-  alt: Key.LeftAlt,
-  leftalt: Key.LeftAlt,
-  rightalt: Key.RightAlt,
-  altgr: Key.RightAlt,
-  ctrl: Key.LeftControl,
-  control: Key.LeftControl,
-  leftctrl: Key.LeftControl,
-  leftcontrol: Key.LeftControl,
-  rightctrl: Key.RightControl,
-  rightcontrol: Key.RightControl,
-  strg: Key.LeftControl,
-  shift: Key.LeftShift,
-  leftshift: Key.LeftShift,
-  rightshift: Key.RightShift,
-  super: Key.LeftWin,
-  win: Key.LeftWin,
-  windows: Key.LeftWin,
-  leftwin: Key.LeftWin,
-  leftsuper: Key.LeftWin,
-  meta: Key.LeftWin,
-  cmd: Key.LeftWin,
-  tab: Key.Tab,
-  enter: Key.Return,
-  return: Key.Return,
-  esc: Key.Escape,
-  escape: Key.Escape,
-  space: Key.Space,
-  spacebar: Key.Space,
-  backspace: Key.Backspace,
-  del: Key.Delete,
-  delete: Key.Delete,
-  ins: Key.Insert,
-  insert: Key.Insert,
-  home: Key.Home,
-  end: Key.End,
-  pageup: Key.PageUp,
-  pgup: Key.PageUp,
-  pagedown: Key.PageDown,
-  pgdn: Key.PageDown,
-  up: Key.Up,
-  arrowup: Key.Up,
-  down: Key.Down,
-  arrowdown: Key.Down,
-  left: Key.Left,
-  arrowleft: Key.Left,
-  right: Key.Right,
-  arrowright: Key.Right,
-  print: Key.Print,
-  printscreen: Key.Print,
-  capslock: Key.CapsLock,
-  audioplay: Key.AudioPlay,
-  play: Key.AudioPlay,
-  playpause: Key.AudioPlay,
-  mediaplaypause: Key.AudioPlay,
-  audiopause: Key.AudioPause,
-  pause: Key.AudioPause,
-  audiostop: Key.AudioStop,
-  stop: Key.AudioStop,
-  audionext: Key.AudioNext,
-  next: Key.AudioNext,
-  nexttrack: Key.AudioNext,
-  audioprev: Key.AudioPrev,
-  prev: Key.AudioPrev,
-  prevtrack: Key.AudioPrev,
-  previous: Key.AudioPrev,
-  audiovolup: Key.AudioVolUp,
-  volup: Key.AudioVolUp,
-  volumeup: Key.AudioVolUp,
-  audiovoldown: Key.AudioVolDown,
-  voldown: Key.AudioVolDown,
-  volumedown: Key.AudioVolDown,
-  audiomute: Key.AudioMute,
-  mute: Key.AudioMute,
-  volumemute: Key.AudioMute,
-  ',': Key.Comma,
-  comma: Key.Comma,
-  '.': Key.Period,
-  period: Key.Period,
-  '/': Key.Slash,
-  slash: Key.Slash,
-  '-': Key.Minus,
-  minus: Key.Minus,
-  '=': Key.Equal,
-  equal: Key.Equal,
-  '[': Key.LeftBracket,
-  ']': Key.RightBracket,
-  '\\': Key.Backslash,
-  ';': Key.Semicolon,
-  "'": Key.Quote,
-  '`': Key.Grave,
+const KEY_ALIAS_NAME_MAP: Record<string, keyof typeof Key> = {
+  alt: 'LeftAlt',
+  leftalt: 'LeftAlt',
+  rightalt: 'RightAlt',
+  altgr: 'RightAlt',
+  ctrl: 'LeftControl',
+  control: 'LeftControl',
+  leftctrl: 'LeftControl',
+  leftcontrol: 'LeftControl',
+  rightctrl: 'RightControl',
+  rightcontrol: 'RightControl',
+  strg: 'LeftControl',
+  shift: 'LeftShift',
+  leftshift: 'LeftShift',
+  rightshift: 'RightShift',
+  super: 'LeftWin',
+  win: 'LeftWin',
+  windows: 'LeftWin',
+  leftwin: 'LeftWin',
+  leftsuper: 'LeftWin',
+  meta: 'LeftWin',
+  cmd: 'LeftWin',
+  tab: 'Tab',
+  enter: 'Return',
+  return: 'Return',
+  esc: 'Escape',
+  escape: 'Escape',
+  space: 'Space',
+  spacebar: 'Space',
+  backspace: 'Backspace',
+  del: 'Delete',
+  delete: 'Delete',
+  ins: 'Insert',
+  insert: 'Insert',
+  home: 'Home',
+  end: 'End',
+  pageup: 'PageUp',
+  pgup: 'PageUp',
+  pagedown: 'PageDown',
+  pgdn: 'PageDown',
+  up: 'Up',
+  arrowup: 'Up',
+  down: 'Down',
+  arrowdown: 'Down',
+  left: 'Left',
+  arrowleft: 'Left',
+  right: 'Right',
+  arrowright: 'Right',
+  print: 'Print',
+  printscreen: 'Print',
+  capslock: 'CapsLock',
+  audioplay: 'AudioPlay',
+  play: 'AudioPlay',
+  playpause: 'AudioPlay',
+  mediaplaypause: 'AudioPlay',
+  audiopause: 'AudioPause',
+  pause: 'AudioPause',
+  audiostop: 'AudioStop',
+  stop: 'AudioStop',
+  audionext: 'AudioNext',
+  next: 'AudioNext',
+  nexttrack: 'AudioNext',
+  audioprev: 'AudioPrev',
+  prev: 'AudioPrev',
+  prevtrack: 'AudioPrev',
+  previous: 'AudioPrev',
+  audiovolup: 'AudioVolUp',
+  volup: 'AudioVolUp',
+  volumeup: 'AudioVolUp',
+  audiovoldown: 'AudioVolDown',
+  voldown: 'AudioVolDown',
+  volumedown: 'AudioVolDown',
+  audiomute: 'AudioMute',
+  mute: 'AudioMute',
+  volumemute: 'AudioMute',
+  ',': 'Comma',
+  comma: 'Comma',
+  '.': 'Period',
+  period: 'Period',
+  '/': 'Slash',
+  slash: 'Slash',
+  '-': 'Minus',
+  minus: 'Minus',
+  '=': 'Equal',
+  equal: 'Equal',
+  '[': 'LeftBracket',
+  ']': 'RightBracket',
+  '\\': 'Backslash',
+  ';': 'Semicolon',
+  "'": 'Quote',
+  '`': 'Grave',
 };
 
-function parseKeysToNutKeys(keysStr: string): Key[] {
+function parseKeysToNutKeys(keysStr: string, KeyEnum: typeof Key): Key[] {
   if (!keysStr || !keysStr.trim()) {
     throw new Error('Empty shortcut keys');
   }
@@ -379,40 +412,37 @@ function parseKeysToNutKeys(keysStr: string): Key[] {
   const mapped: Key[] = [];
   for (const token of tokens) {
     const normalized = token.toLowerCase().replace(/[\s_-]+/g, '');
-    if (KEY_ALIAS_MAP[normalized] !== undefined) {
-      mapped.push(KEY_ALIAS_MAP[normalized]);
-      continue;
-    }
-    if (KEY_ALIAS_MAP[token.toLowerCase()] !== undefined) {
-      mapped.push(KEY_ALIAS_MAP[token.toLowerCase()]);
+    const aliasName = KEY_ALIAS_NAME_MAP[normalized] ?? KEY_ALIAS_NAME_MAP[token.toLowerCase()];
+    if (aliasName !== undefined) {
+      mapped.push(KeyEnum[aliasName]);
       continue;
     }
     if (/^[a-z]$/i.test(token)) {
       const upper = token.toUpperCase() as keyof typeof Key;
-      if (Key[upper] !== undefined) {
-        mapped.push(Key[upper]);
+      if (KeyEnum[upper] !== undefined) {
+        mapped.push(KeyEnum[upper]);
         continue;
       }
     }
     if (/^[0-9]$/.test(token)) {
       const numKey = `Num${token}` as keyof typeof Key;
-      if (Key[numKey] !== undefined) {
-        mapped.push(Key[numKey]);
+      if (KeyEnum[numKey] !== undefined) {
+        mapped.push(KeyEnum[numKey]);
         continue;
       }
     }
     if (/^f([1-9]|1[0-9]|2[0-4])$/i.test(token)) {
       const fnKey = token.toUpperCase() as keyof typeof Key;
-      if (Key[fnKey] !== undefined) {
-        mapped.push(Key[fnKey]);
+      if (KeyEnum[fnKey] !== undefined) {
+        mapped.push(KeyEnum[fnKey]);
         continue;
       }
     }
-    const exactMatch = (Object.keys(Key) as Array<keyof typeof Key>).find(
-      (k) => k.toLowerCase() === token.toLowerCase() && typeof Key[k] === 'number'
+    const exactMatch = (Object.keys(KeyEnum) as Array<keyof typeof Key>).find(
+      (k) => k.toLowerCase() === token.toLowerCase() && typeof KeyEnum[k] === 'number'
     );
     if (exactMatch !== undefined) {
-      mapped.push(Key[exactMatch]);
+      mapped.push(KeyEnum[exactMatch]);
       continue;
     }
     throw new Error(`Unsupported key token: "${token}"`);
@@ -422,8 +452,9 @@ function parseKeysToNutKeys(keysStr: string): Key[] {
 }
 
 async function executeKeyShortcut(keysStr: string) {
-  const keys = parseKeysToNutKeys(keysStr);
-  await keyboard.type(...keys);
+  const nut = await getNutModule();
+  const keys = parseKeysToNutKeys(keysStr, nut.Key);
+  await nut.keyboard.type(...keys);
 }
 
 ipcMain.handle('get-pairing-info', () => {
@@ -453,6 +484,12 @@ ipcMain.handle('get-client-count', () => {
   return authenticatedClients.size;
 });
 
+ipcMain.handle('consume-pending-cloud-sync', () => {
+  const wasPending = pendingCloudSync;
+  pendingCloudSync = false;
+  return wasPending;
+});
+
 ipcMain.on('set-uid', (event, secret) => {
   expectedSecret = secret;
 });
@@ -467,7 +504,7 @@ function setupTray() {
   tray = new Tray(resolveAssetPath('tray_icon.png'));
   
   const contextMenu = Menu.buildFromTemplate([
-    { label: 'Show FreeDeck', click: () => mainWindow?.show() },
+    { label: 'Open FreeDeck', click: () => { void openMainWindow(); } },
     { label: 'Quit', click: () => {
       app.isQuitting = true;
       app.quit();
@@ -478,7 +515,7 @@ function setupTray() {
   tray.setContextMenu(contextMenu);
   
   tray.on('click', () => {
-    mainWindow?.show();
+    void openMainWindow();
   });
 }
 
@@ -589,11 +626,7 @@ if (!gotTheLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.show();
-      mainWindow.focus();
-    }
+    void openMainWindow();
   });
 
   app.on('window-all-closed', (e: Event) => {
@@ -605,17 +638,15 @@ if (!gotTheLock) {
     if (!isDev) {
       app.setLoginItemSettings({
         openAtLogin: true,
-        path: app.getPath('exe')
+        path: app.getPath('exe'),
+        args: ['--minimized'],
       });
-      try {
-        await startLocalUiServer();
-      } catch (err) {
-        console.error('Failed to start local UI server:', err);
-      }
     }
-    createWindow();
     try { setupTray(); } catch(e) { console.error('Tray setup failed', e); }
     setupWebSocket();
+    if (!process.argv.includes('--minimized')) {
+      await openMainWindow();
+    }
   });
 
   app.on('will-quit', () => {
