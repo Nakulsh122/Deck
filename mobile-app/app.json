@@ -23,7 +23,10 @@
       },
       "permissions": [
         "android.permission.CAMERA",
-        "android.permission.INTERNET"
+        "android.permission.INTERNET",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.ACCESS_WIFI_STATE",
+        "android.permission.ACCESS_NETWORK_STATE"
       ],
       "predictiveBackGestureEnabled": false,
       "package": "com.nakulsh122steam.mobileapp"
@@ -33,6 +36,16 @@
         "expo-camera",
         {
           "cameraPermission": "Allow Free Deck to access the camera to scan the PC pairing QR code."
+        }
+      ],
+      [
+        "expo-speech-recognition",
+        {
+          "microphonePermission": "Allow Free Deck to access your microphone for voice-to-text input.",
+          "speechRecognitionPermission": "Allow Free Deck to convert your speech into text to send to your PC.",
+          "androidSpeechServicePackages": [
+            "com.google.android.googlequicksearchbox"
+          ]
         }
       ],
       "expo-status-bar",

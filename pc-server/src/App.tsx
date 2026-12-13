@@ -7,11 +7,35 @@ import { DEFAULT_SHORTCUTS } from './utils/presets';
 
 const CLOUD_ENABLED_KEY = 'freedeck_cloud_enabled';
 
+interface EndpointCandidate {
+  url: string;
+  kind: 'lan' | 'mdns' | 'vpn' | 'tunnel';
+  label: string;
+}
+
 interface PairingInfo {
+  pcId?: string;
   ip: string;
   port: number;
   secret: string;
   pcName?: string;
+  endpoints?: string[];
+  endpointDetails?: EndpointCandidate[];
+  tunnelUrl?: string | null;
+  warpDetected?: boolean;
+  warpAdapterName?: string | null;
+}
+
+interface TunnelStatus {
+  state: 'stopped' | 'starting' | 'running' | 'installing' | 'error';
+  cloudflaredInstalled: boolean;
+  cloudflaredPath: string | null;
+  tunnelUrl: string | null;
+  mode: 'quick' | 'named' | null;
+  warpDetected: boolean;
+  warpAdapterName: string | null;
+  error?: string;
+  downloadProgress?: number;
 }
 
 function getFolderAccent(folder: string): { accent: string; bg: string; border: string } {
@@ -48,15 +72,25 @@ function App() {
   const [newKeys, setNewKeys] = useState('');
   const [newLabel, setNewLabel] = useState('');
 
+  // Cloudflare WARP & Tunnel state
+  const [tunnelStatus, setTunnelStatus] = useState<TunnelStatus | null>(null);
+  const [showNamedTunnel, setShowNamedTunnel] = useState(false);
+  const [namedToken, setNamedToken] = useState('');
+  const [namedHostname, setNamedHostname] = useState('');
+
   useEffect(() => {
     const api = (window as any).electronAPI;
     let unsubPairing: (() => void) | undefined;
+    let unsubTunnel: (() => void) | undefined;
     let unsubShortcuts: (() => void) | undefined;
     let unsubClients: (() => void) | undefined;
 
     if (api) {
       unsubPairing = api.onPairingInfo?.((info: PairingInfo) => {
         setLocalNetworkInfo(info);
+      });
+      unsubTunnel = api.onTunnelStatus?.((status: TunnelStatus) => {
+        setTunnelStatus(status);
       });
       unsubShortcuts = api.onShortcutsUpdated?.((list: Shortcut[]) => {
         if (Array.isArray(list)) {
@@ -75,6 +109,16 @@ function App() {
       api.getPairingInfo?.().then((info: PairingInfo) => {
         if (info) setLocalNetworkInfo(info);
       });
+      api.getTunnelStatus?.().then((status: TunnelStatus) => {
+        if (status) setTunnelStatus(status);
+      });
+      api.getTunnelConfig?.().then((cfg: { tunnelToken?: string; namedHostname?: string }) => {
+        if (cfg?.tunnelToken) {
+          setNamedToken(cfg.tunnelToken);
+          setNamedHostname(cfg.namedHostname || '');
+          setShowNamedTunnel(true);
+        }
+      });
       api.getShortcuts?.().then((list: Shortcut[]) => {
         if (Array.isArray(list) && list.length > 0) setSavedShortcuts(list);
       });
@@ -82,7 +126,14 @@ function App() {
         if (typeof count === 'number') setConnectedClients(count);
       });
     } else {
-      setLocalNetworkInfo({ ip: '192.168.1.100', port: 8080, secret: 'devsecret', pcName: 'Web Preview' });
+      setLocalNetworkInfo({
+        pcId: 'dev-preview-pc',
+        ip: '192.168.1.100',
+        port: 8080,
+        secret: 'devsecret',
+        pcName: 'Web Preview',
+        endpoints: ['ws://192.168.1.100:8080'],
+      });
     }
 
     let unsubscribeAuth: (() => void) | undefined;
@@ -99,6 +150,7 @@ function App() {
     return () => {
       unsubscribeAuth?.();
       unsubPairing?.();
+      unsubTunnel?.();
       unsubShortcuts?.();
       unsubClients?.();
     };
@@ -199,6 +251,40 @@ function App() {
     if (updated) setLocalNetworkInfo(updated);
   };
 
+  const handleRefreshNetwork = async () => {
+    const api = (window as any).electronAPI;
+    const [info, tStatus] = await Promise.all([
+      api?.getPairingInfo?.(),
+      api?.getTunnelStatus?.(),
+    ]);
+    if (info) setLocalNetworkInfo(info);
+    if (tStatus) setTunnelStatus(tStatus);
+  };
+
+  const handleInstallCloudflared = async () => {
+    const res = await (window as any).electronAPI?.installCloudflared?.();
+    if (res) setTunnelStatus(res);
+  };
+
+  const handleStartQuickTunnel = async () => {
+    const res = await (window as any).electronAPI?.startTunnel?.();
+    if (res) setTunnelStatus(res);
+  };
+
+  const handleStartNamedTunnel = async () => {
+    if (!namedToken.trim()) return;
+    const res = await (window as any).electronAPI?.startTunnel?.({
+      token: namedToken.trim(),
+      namedHostname: namedHostname.trim(),
+    });
+    if (res) setTunnelStatus(res);
+  };
+
+  const handleStopTunnel = async () => {
+    const res = await (window as any).electronAPI?.stopTunnel?.();
+    if (res) setTunnelStatus(res);
+  };
+
   const handleImport = async () => {
     if (!shortcutText.trim()) return;
     try {
@@ -240,9 +326,11 @@ function App() {
 
   const qrPayload = localNetworkInfo
     ? JSON.stringify({
+        pcId: localNetworkInfo.pcId,
         ip: localNetworkInfo.ip,
         port: localNetworkInfo.port,
         secret: localNetworkInfo.secret,
+        endpoints: localNetworkInfo.endpoints,
       })
     : '';
 
@@ -462,7 +550,7 @@ function App() {
                     <QRCodeSVG
                       value={qrPayload}
                       size={210}
-                      level="Q"
+                      level="M"
                       bgColor="#E2EEFA"
                       fgColor="#07182B"
                     />
@@ -481,7 +569,7 @@ function App() {
                     }}
                   >
                     <div style={{ marginBottom: '4px' }}>
-                      Address:{' '}
+                      Primary Address:{' '}
                       <strong style={{ color: '#FFFFFF' }}>
                         {localNetworkInfo.ip}:{localNetworkInfo.port}
                       </strong>
@@ -499,9 +587,55 @@ function App() {
                         {localNetworkInfo.secret}
                       </code>
                     </div>
+                    {localNetworkInfo.endpointDetails && localNetworkInfo.endpointDetails.length > 0 ? (
+                      <div
+                        style={{
+                          marginTop: '10px',
+                          paddingTop: '10px',
+                          borderTop: '1px solid #14365C',
+                          textAlign: 'left',
+                        }}
+                      >
+                        <div style={{ fontSize: '11px', fontWeight: 700, color: '#7FA2C7', marginBottom: '6px' }}>
+                          Active Endpoints ({localNetworkInfo.endpointDetails.length})
+                        </div>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                          {localNetworkInfo.endpointDetails.map((ep) => (
+                            <div
+                              key={ep.url}
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                gap: '8px',
+                                fontSize: '11px',
+                                backgroundColor: '#09203A',
+                                padding: '4px 8px',
+                                borderRadius: '6px',
+                              }}
+                            >
+                              <span style={{ color: '#E2EEFA', fontFamily: 'monospace', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                {ep.url}
+                              </span>
+                              <span
+                                style={{
+                                  fontSize: '10px',
+                                  fontWeight: 800,
+                                  textTransform: 'uppercase',
+                                  color: ep.kind === 'tunnel' ? '#4ADE80' : ep.kind === 'vpn' ? '#FBBF24' : '#38BDF8',
+                                  flexShrink: 0,
+                                }}
+                              >
+                                {ep.kind}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ) : null}
                   </div>
 
-                  <div style={{ display: 'flex', gap: '10px', marginTop: '14px' }}>
+                  <div style={{ display: 'flex', gap: '8px', marginTop: '14px', flexWrap: 'wrap', justifyContent: 'center' }}>
                     <button
                       onClick={() => {
                         navigator.clipboard.writeText(qrPayload);
@@ -520,6 +654,21 @@ function App() {
                       }}
                     >
                       {copiedPayload ? '✓ Copied JSON' : 'Copy Pairing JSON'}
+                    </button>
+                    <button
+                      onClick={handleRefreshNetwork}
+                      style={{
+                        padding: '8px 14px',
+                        borderRadius: '8px',
+                        border: '1px solid #14365C',
+                        backgroundColor: 'transparent',
+                        color: '#93C5FD',
+                        fontSize: '12px',
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Refresh IPs
                     </button>
                     <button
                       onClick={handleRegenerateSecret}
@@ -543,7 +692,7 @@ function App() {
               )}
             </div>
 
-            {/* Right: Seamless Info & Config Importer */}
+            {/* Right: VPN / Cloudflare Tunnel, Checklist & Config Importer */}
             <div
               style={{
                 backgroundColor: '#09203A',
@@ -556,14 +705,212 @@ function App() {
               }}
             >
               <div>
-                <h3 style={{ margin: '0 0 8px', fontSize: '18px', fontWeight: 800 }}>
-                  Quick Checklist
-                </h3>
-                <ul style={{ margin: 0, paddingLeft: '18px', color: '#94B3D6', fontSize: '13px', lineHeight: 1.7 }}>
-                  <li>Phone and PC are on the same Wi-Fi network.</li>
-                  <li>Any shortcuts you add on your phone or here sync live in both directions.</li>
-                  <li>Closing this window keeps FreeDeck running quietly in the system tray.</li>
-                </ul>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', gap: '8px' }}>
+                  <h3 style={{ margin: 0, fontSize: '18px', fontWeight: 800 }}>
+                    VPN & Cloudflare Tunnel
+                  </h3>
+                  {(localNetworkInfo?.warpDetected || tunnelStatus?.warpDetected) ? (
+                    <span
+                      style={{
+                        fontSize: '11px',
+                        fontWeight: 800,
+                        padding: '4px 10px',
+                        borderRadius: '14px',
+                        backgroundColor: '#3B2306',
+                        border: '1px solid #F59E0B',
+                        color: '#FCD34D',
+                      }}
+                    >
+                      WARP Detected
+                    </span>
+                  ) : null}
+                </div>
+
+                {(localNetworkInfo?.warpDetected || tunnelStatus?.warpDetected) ? (
+                  <div
+                    style={{
+                      marginBottom: '12px',
+                      padding: '10px 12px',
+                      borderRadius: '8px',
+                      backgroundColor: '#261B09',
+                      border: '1px solid #78350F',
+                      color: '#FDE68A',
+                      fontSize: '12px',
+                      lineHeight: 1.5,
+                    }}
+                  >
+                    Cloudflare WARP ({localNetworkInfo?.warpAdapterName || tunnelStatus?.warpAdapterName || 'active'}) can block or misroute local Wi-Fi connections. Start the Cloudflare Tunnel below so your phone connects reliably over HTTPS/WSS.
+                  </div>
+                ) : null}
+
+                {tunnelStatus?.error ? (
+                  <div
+                    style={{
+                      marginBottom: '10px',
+                      padding: '8px 12px',
+                      borderRadius: '8px',
+                      backgroundColor: '#3B1219',
+                      border: '1px solid #FF4E45',
+                      color: '#FCA5A5',
+                      fontSize: '12px',
+                    }}
+                  >
+                    {tunnelStatus.error}
+                  </div>
+                ) : null}
+
+                {tunnelStatus?.state === 'running' && tunnelStatus.tunnelUrl ? (
+                  <div
+                    style={{
+                      padding: '12px',
+                      borderRadius: '10px',
+                      backgroundColor: '#0A2E1F',
+                      border: '1px solid #1DB954',
+                      marginBottom: '10px',
+                    }}
+                  >
+                    <div style={{ fontSize: '12px', fontWeight: 800, color: '#4ADE80', marginBottom: '4px' }}>
+                      ✓ Tunnel Active ({tunnelStatus.mode === 'named' ? 'Named Tunnel' : 'Quick Tunnel'})
+                    </div>
+                    <div style={{ fontSize: '12px', fontFamily: 'monospace', color: '#E2EEFA', wordBreak: 'break-all' }}>
+                      {tunnelStatus.tunnelUrl}
+                    </div>
+                    <div style={{ fontSize: '11px', color: '#86EFAC', marginTop: '4px' }}>
+                      Included in the QR code automatically — scan once to pair.
+                    </div>
+                  </div>
+                ) : null}
+
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+                  {!tunnelStatus?.cloudflaredInstalled ? (
+                    <button
+                      onClick={handleInstallCloudflared}
+                      disabled={tunnelStatus?.state === 'installing'}
+                      style={{
+                        padding: '9px 14px',
+                        borderRadius: '8px',
+                        border: 'none',
+                        backgroundColor: '#F59E0B',
+                        color: '#07182B',
+                        fontSize: '12px',
+                        fontWeight: 800,
+                        cursor: tunnelStatus?.state === 'installing' ? 'wait' : 'pointer',
+                      }}
+                    >
+                      {tunnelStatus?.state === 'installing'
+                        ? `Downloading cloudflared (${tunnelStatus.downloadProgress ?? 0}%)...`
+                        : 'Download cloudflared (1-Click)'}
+                    </button>
+                  ) : tunnelStatus.state === 'running' || tunnelStatus.state === 'starting' ? (
+                    <button
+                      onClick={handleStopTunnel}
+                      style={{
+                        padding: '9px 14px',
+                        borderRadius: '8px',
+                        border: '1px solid #EF4444',
+                        backgroundColor: '#3B1219',
+                        color: '#FCA5A5',
+                        fontSize: '12px',
+                        fontWeight: 800,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      {tunnelStatus.state === 'starting' ? 'Starting Tunnel... (Cancel)' : 'Stop Tunnel'}
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        onClick={handleStartQuickTunnel}
+                        style={{
+                          padding: '9px 14px',
+                          borderRadius: '8px',
+                          border: 'none',
+                          backgroundColor: '#38BDF8',
+                          color: '#07182B',
+                          fontSize: '12px',
+                          fontWeight: 800,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        Start Quick Tunnel (No Account)
+                      </button>
+                      <button
+                        onClick={() => setShowNamedTunnel((v) => !v)}
+                        style={{
+                          padding: '9px 12px',
+                          borderRadius: '8px',
+                          border: '1px solid #1E4E79',
+                          backgroundColor: '#051324',
+                          color: '#93C5FD',
+                          fontSize: '12px',
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        {showNamedTunnel ? 'Hide Token Mode' : 'Use Persistent Token'}
+                      </button>
+                    </>
+                  )}
+                </div>
+
+                {showNamedTunnel && tunnelStatus?.cloudflaredInstalled && tunnelStatus.state !== 'running' ? (
+                  <div
+                    style={{
+                      marginTop: '12px',
+                      padding: '12px',
+                      borderRadius: '10px',
+                      backgroundColor: '#051324',
+                      border: '1px solid #14365C',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '8px',
+                    }}
+                  >
+                    <input
+                      value={namedHostname}
+                      onChange={(e) => setNamedHostname(e.target.value)}
+                      placeholder="Hostname (e.g. deck.yourdomain.com)"
+                      style={{
+                        padding: '8px 10px',
+                        borderRadius: '6px',
+                        border: '1px solid #14365C',
+                        backgroundColor: '#09203A',
+                        color: '#E2EEFA',
+                        fontSize: '12px',
+                      }}
+                    />
+                    <input
+                      value={namedToken}
+                      onChange={(e) => setNamedToken(e.target.value)}
+                      placeholder="Cloudflare Tunnel Token"
+                      type="password"
+                      style={{
+                        padding: '8px 10px',
+                        borderRadius: '6px',
+                        border: '1px solid #14365C',
+                        backgroundColor: '#09203A',
+                        color: '#E2EEFA',
+                        fontSize: '12px',
+                      }}
+                    />
+                    <button
+                      onClick={handleStartNamedTunnel}
+                      disabled={!namedToken.trim()}
+                      style={{
+                        padding: '8px 12px',
+                        borderRadius: '6px',
+                        border: 'none',
+                        backgroundColor: namedToken.trim() ? '#4ADE80' : '#14365C',
+                        color: namedToken.trim() ? '#07182B' : '#7FA2C7',
+                        fontSize: '12px',
+                        fontWeight: 800,
+                        cursor: namedToken.trim() ? 'pointer' : 'not-allowed',
+                      }}
+                    >
+                      Start Persistent Tunnel
+                    </button>
+                  </div>
+                ) : null}
               </div>
 
               <div style={{ borderTop: '1px solid #14365C', paddingTop: '18px' }}>

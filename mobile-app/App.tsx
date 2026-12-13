@@ -4,6 +4,7 @@ import {
   Text,
   View,
   TouchableOpacity,
+  Pressable,
   TextInput,
   Platform,
   ScrollView,
@@ -14,6 +15,7 @@ import {
   AppState,
   BackHandler,
   Image,
+  KeyboardAvoidingView,
 } from 'react-native';
 import {
   SafeAreaProvider,
@@ -22,8 +24,16 @@ import {
 } from 'react-native-safe-area-context';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { CameraView, useCameraPermissions } from 'expo-camera';
+import * as Network from 'expo-network';
+import { getLocales } from 'expo-localization';
+import {
+  ExpoSpeechRecognitionModule,
+  useSpeechRecognitionEvent,
+} from 'expo-speech-recognition';
 
 const SAVED_PC_STORAGE_KEY = '@freedeck/saved_pc_v1';
+const ALTTAB_INTERVAL_STORAGE_KEY = '@freedeck/alttab_interval_v1';
+const ALTTAB_SPEED_OPTIONS = [200, 300, 500] as const;
 
 interface Shortcut {
   id: string;
@@ -33,10 +43,72 @@ interface Shortcut {
 }
 
 interface SavedPairing {
+  pcId?: string;
   ip: string;
   port: number;
   secret: string;
   pcName?: string;
+  endpoints?: string[];
+}
+
+interface DiscoveredPc {
+  pcId?: string;
+  pcName?: string;
+  ip: string;
+  port: number;
+  endpoints?: string[];
+}
+
+function normalizeEndpointUrl(raw: string, fallbackPort = 8080): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  if (/^wss?:\/\//i.test(trimmed)) return trimmed;
+  if (/^https:\/\//i.test(trimmed)) return trimmed.replace(/^https:\/\//i, 'wss://');
+  if (/^http:\/\//i.test(trimmed)) return trimmed.replace(/^http:\/\//i, 'ws://');
+
+  const isIpOrLocal =
+    /^\d{1,3}(\.\d{1,3}){3}(:\d+)?$/.test(trimmed) ||
+    /\.local(:\d+)?$/i.test(trimmed);
+
+  if (trimmed.includes(':')) {
+    return isIpOrLocal ? `ws://${trimmed}` : `wss://${trimmed}`;
+  }
+  return isIpOrLocal ? `ws://${trimmed}:${fallbackPort}` : `wss://${trimmed}`;
+}
+
+function extractHostFromUrl(url: string): string {
+  return url.replace(/^wss?:\/\//i, '').split('/')[0].split(':')[0];
+}
+
+function buildCandidateEndpoints(
+  primaryIp: string,
+  port: number,
+  endpoints?: string[]
+): string[] {
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  const add = (candidate?: string) => {
+    if (!candidate) return;
+    const normalized = normalizeEndpointUrl(candidate, port);
+    if (normalized && !seen.has(normalized)) {
+      seen.add(normalized);
+      ordered.push(normalized);
+    }
+  };
+
+  add(primaryIp);
+  if (Array.isArray(endpoints)) {
+    endpoints.forEach(add);
+  }
+  return ordered;
+}
+
+function joinTranscript(prefix: string, transcript: string): string {
+  const cleanPrefix = prefix.trim();
+  const cleanTranscript = transcript.trim();
+  if (!cleanPrefix) return cleanTranscript;
+  if (!cleanTranscript) return cleanPrefix;
+  return `${cleanPrefix} ${cleanTranscript}`;
 }
 
 interface FolderTheme {
@@ -149,6 +221,8 @@ function MainApp() {
   const [manualPort, setManualPort] = useState('8080');
   const [manualSecret, setManualSecret] = useState('');
   const [devQrInput, setDevQrInput] = useState('');
+  const [isScanningWifi, setIsScanningWifi] = useState(false);
+  const [discoveredPcs, setDiscoveredPcs] = useState<DiscoveredPc[]>([]);
 
   // Deck state
   const [shortcuts, setShortcuts] = useState<Shortcut[]>([]);
@@ -160,11 +234,28 @@ function MainApp() {
   const [ws, setWs] = useState<WebSocket | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const savedPairingRef = useRef<SavedPairing | null>(null);
+  const connectAttemptIdRef = useRef(0);
   const [connectedHost, setConnectedHost] = useState('');
+  const [connectingStatus, setConnectingStatus] = useState('Reconnecting...');
   const [isConnected, setIsConnected] = useState(false);
   const [isConnecting, setIsConnecting] = useState(false);
   const [lastExecutedId, setLastExecutedId] = useState<string | null>(null);
   const [statusFeedback, setStatusFeedback] = useState<{ text: string; isError?: boolean } | null>(null);
+
+  // Hold-to-cycle Alt+Tab state
+  const [altTabIntervalMs, setAltTabIntervalMs] = useState<number>(300);
+  const [isAltTabHolding, setIsAltTabHolding] = useState(false);
+  const [altTabStepCount, setAltTabStepCount] = useState(0);
+  const altTabTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const isAltTabHoldingRef = useRef(false);
+
+  // Bottom voice-to-text bar state
+  const [voiceDraft, setVoiceDraft] = useState('');
+  const [isListening, setIsListening] = useState(false);
+  const [isSendingText, setIsSendingText] = useState(false);
+  const speechPrefixRef = useRef('');
+  const micPressActiveRef = useRef(false);
+  const deviceLocale = getLocales()?.[0]?.languageTag || 'en-US';
 
   // Add shortcut / folder modal state
   const [addModalVisible, setAddModalVisible] = useState(false);
@@ -186,9 +277,261 @@ function MainApp() {
     setFolders(Object.keys(fMap).map((k) => ({ name: k, count: fMap[k] })));
   };
 
-  const connectToPc = (ip: string, port: number, secret: string, isAutoReconnect = false) => {
+  const discoverLocalPcs = async (targetPcId?: string): Promise<DiscoveredPc[]> => {
+    if (Platform.OS === 'web') return [];
+    try {
+      const phoneIp = await Network.getIpAddressAsync();
+      if (!phoneIp || phoneIp === '0.0.0.0' || phoneIp === '127.0.0.1') {
+        return [];
+      }
+      const isPrivateLan = /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[0-1])\.)/.test(phoneIp);
+      if (!isPrivateLan) return [];
+
+      const octets = phoneIp.split('.');
+      if (octets.length !== 4) return [];
+      const prefix = octets.slice(0, 3).join('.');
+      const selfOctet = Number(octets[3]);
+
+      const hosts: string[] = [];
+      for (let i = 1; i <= 254; i++) {
+        if (i !== selfOctet) hosts.push(`${prefix}.${i}`);
+      }
+
+      const found: DiscoveredPc[] = [];
+      const batchSize = 32;
+
+      for (let i = 0; i < hosts.length; i += batchSize) {
+        const batch = hosts.slice(i, i + batchSize);
+        const results = await Promise.all(
+          batch.map(async (candidateIp): Promise<DiscoveredPc | null> => {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 480);
+            try {
+              const res = await fetch(`http://${candidateIp}:8080/health`, {
+                signal: controller.signal,
+              });
+              if (!res.ok) return null;
+              const data = await res.json();
+              if (data?.app === 'FreeDeck' && data?.ok) {
+                return {
+                  pcId: data.pcId,
+                  pcName: data.pcName,
+                  ip: candidateIp,
+                  port: Number(data.port) || 8080,
+                  endpoints: Array.isArray(data.endpoints) ? data.endpoints : undefined,
+                };
+              }
+              return null;
+            } catch {
+              return null;
+            } finally {
+              clearTimeout(timer);
+            }
+          })
+        );
+
+        for (const item of results) {
+          if (item) {
+            found.push(item);
+            if (targetPcId && item.pcId === targetPcId) {
+              return found;
+            }
+          }
+        }
+      }
+
+      return found;
+    } catch {
+      return [];
+    }
+  };
+
+  const handleScanWifiForPcs = async () => {
+    setError('');
+    setIsScanningWifi(true);
+    try {
+      const list = await discoverLocalPcs();
+      setDiscoveredPcs(list);
+      if (list.length === 0) {
+        setError('No FreeDeck PC found on this Wi-Fi subnet. Verify PC app is running and port 8080 is allowed.');
+      }
+    } finally {
+      setIsScanningWifi(false);
+    }
+  };
+
+  const attemptSocketAuth = (
+    targetUrl: string,
+    secret: string,
+    timeoutMs: number
+  ): Promise<{
+    socket: WebSocket;
+    url: string;
+    pcName?: string;
+    pcId?: string;
+    endpoints?: string[];
+  }> =>
+    new Promise((resolve, reject) => {
+      let settled = false;
+      let opened = false;
+
+      let socket: WebSocket;
+      try {
+        socket = new WebSocket(targetUrl);
+      } catch (err: any) {
+        reject({ authRejected: false, message: err?.message || `Invalid URL: ${targetUrl}` });
+        return;
+      }
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        socket.onopen = null;
+        socket.onmessage = null;
+        socket.onerror = null;
+        socket.onclose = null;
+      };
+
+      const fail = (authRejected: boolean, message: string) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try {
+          socket.close();
+        } catch {
+          // ignore
+        }
+        reject({ authRejected, message });
+      };
+
+      const timer = setTimeout(() => {
+        fail(false, `Timed out connecting to ${targetUrl}`);
+      }, timeoutMs);
+
+      socket.onopen = () => {
+        opened = true;
+        try {
+          socket.send(JSON.stringify({ type: 'AUTH', secret }));
+        } catch (err: any) {
+          fail(false, err?.message || 'Failed to send AUTH');
+        }
+      };
+
+      socket.onmessage = (e) => {
+        try {
+          const cmd = JSON.parse(e.data);
+          if (cmd.type === 'AUTH_SUCCESS') {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve({
+              socket,
+              url: targetUrl,
+              pcName: cmd.pcName,
+              pcId: cmd.pcId,
+              endpoints: Array.isArray(cmd.endpoints) ? cmd.endpoints : undefined,
+            });
+          }
+        } catch {
+          // ignore malformed message during auth
+        }
+      };
+
+      socket.onerror = (e: any) => {
+        const detail = e?.message ? ` (${e.message})` : '';
+        fail(false, `Connection failed to ${targetUrl}${detail}`);
+      };
+
+      socket.onclose = (e: any) => {
+        if (opened && e?.code === 4003) {
+          fail(true, 'Pairing secret expired or rejected. Please scan the PC QR code again.');
+        } else {
+          const reason = e?.reason ? ` (${e.reason})` : '';
+          fail(false, `Connection closed (${targetUrl})${reason}`);
+        }
+      };
+    });
+
+  const attachLiveSocketHandlers = (
+    socket: WebSocket,
+    connectedUrl: string,
+    pairingData: SavedPairing
+  ) => {
+    if (wsRef.current && wsRef.current !== socket) {
+      try {
+        wsRef.current.close();
+      } catch {
+        // ignore
+      }
+    }
+    wsRef.current = socket;
+    setWs(socket);
+
+    const displayHost = extractHostFromUrl(connectedUrl);
+    const hostLabel = pairingData.pcName ? `${pairingData.pcName} (${displayHost})` : displayHost;
+    setConnectedHost(hostLabel);
+    setIsConnected(true);
+    setIsConnecting(false);
+    setStatusFeedback(null);
+    setScreen('controller');
+
+    socket.onmessage = (e) => {
+      try {
+        const cmd = JSON.parse(e.data);
+        if (cmd.type === 'SHORTCUTS') {
+          applyShortcutsList(cmd.shortcuts || []);
+        } else if (cmd.type === 'EXEC_RESULT') {
+          setIsSendingText(false);
+          if (cmd.ok) {
+            setStatusFeedback({ text: `✓ ${cmd.command || cmd.keys}` });
+          } else {
+            setStatusFeedback({ text: cmd.error || `Failed: ${cmd.keys}`, isError: true });
+          }
+        } else if (cmd.type === 'SHORTCUT_ERROR') {
+          setStatusFeedback({ text: cmd.error || 'Could not save shortcut', isError: true });
+        }
+      } catch (err: any) {
+        console.error('Error handling message from PC:', err);
+      }
+    };
+
+    socket.onerror = () => {
+      // onclose handles state transition cleanly
+    };
+
+    socket.onclose = () => {
+      if (isAltTabHoldingRef.current) {
+        if (altTabTimerRef.current) {
+          clearInterval(altTabTimerRef.current);
+          altTabTimerRef.current = null;
+        }
+        isAltTabHoldingRef.current = false;
+        setIsAltTabHolding(false);
+        setAltTabStepCount(0);
+      }
+      setIsSendingText(false);
+      setIsConnecting(false);
+      setIsConnected(false);
+      if (wsRef.current === socket) {
+        wsRef.current = null;
+        setWs(null);
+      }
+      setStatusFeedback({ text: 'Connection lost. Tap status pill to reconnect.', isError: true });
+    };
+
+    socket.send(JSON.stringify({ type: 'GET_SHORTCUTS' }));
+  };
+
+  const connectToPc = async (
+    ipOrUrl: string,
+    port: number,
+    secret: string,
+    isAutoReconnect = false,
+    extra?: { pcId?: string; endpoints?: string[] }
+  ) => {
+    const attemptId = ++connectAttemptIdRef.current;
     setError('');
     setIsConnecting(true);
+    setConnectingStatus('Connecting to PC...');
 
     if (wsRef.current) {
       try {
@@ -196,132 +539,131 @@ function MainApp() {
       } catch {
         // ignore stale socket close error
       }
+      wsRef.current = null;
+      setWs(null);
     }
 
-    let opened = false;
-    let authenticated = false;
-    let settled = false;
+    const cleanIp = ipOrUrl.trim();
+    const cleanSecret = secret.trim();
+    const candidates = buildCandidateEndpoints(cleanIp, port, extra?.endpoints);
+
+    const tryCandidateGroup = async (urls: string[], timeoutMs: number) => {
+      for (const url of urls) {
+        if (attemptId !== connectAttemptIdRef.current) return null;
+        try {
+          return await attemptSocketAuth(url, cleanSecret, timeoutMs);
+        } catch (err: any) {
+          if (err?.authRejected) throw err;
+        }
+      }
+      return null;
+    };
 
     try {
-      const cleanIp = ip.trim();
-      const cleanSecret = secret.trim();
-      const targetUrl = `ws://${cleanIp}:${port}`;
-      const socket = new WebSocket(targetUrl);
-      wsRef.current = socket;
-      setWs(socket);
+      const lanCandidates = candidates.filter(
+        (u) => u.startsWith('ws://') && !/\.local[:/]/i.test(u)
+      );
+      const mdnsCandidates = candidates.filter((u) => /\.local[:/]/i.test(u));
+      const tunnelCandidates = candidates.filter((u) => u.startsWith('wss://'));
 
-      const timeoutId = setTimeout(() => {
-        if (!settled && socket.readyState === WebSocket.CONNECTING) {
-          settled = true;
-          try {
-            socket.close();
-          } catch {
-            // ignore
-          }
-          setIsConnecting(false);
-          setIsConnected(false);
-          setError(`Connection timed out (${targetUrl}). Verify PC is running on the same Wi-Fi.`);
-          setScanned(false);
-          if (isAutoReconnect) setScreen('login');
+      let winner = await tryCandidateGroup(lanCandidates, 1600);
+      if (!winner && attemptId === connectAttemptIdRef.current && mdnsCandidates.length > 0) {
+        setConnectingStatus('Checking .local hostname...');
+        winner = await tryCandidateGroup(mdnsCandidates, 2000);
+      }
+
+      if (!winner && attemptId === connectAttemptIdRef.current && tunnelCandidates.length > 0) {
+        setConnectingStatus('Connecting via Tunnel / VPN...');
+        winner = await tryCandidateGroup(tunnelCandidates, 5500);
+      }
+
+      // If saved LAN/tunnel endpoints failed, auto-scan the local Wi-Fi subnet for matching pcId
+      if (!winner && attemptId === connectAttemptIdRef.current && Platform.OS !== 'web') {
+        setConnectingStatus('IP may have changed — scanning Wi-Fi...');
+        const discovered = await discoverLocalPcs(extra?.pcId);
+        const prioritized = extra?.pcId
+          ? [
+              ...discovered.filter((d) => d.pcId === extra.pcId),
+              ...discovered.filter((d) => d.pcId !== extra.pcId),
+            ]
+          : discovered;
+
+        for (const pc of prioritized) {
+          if (attemptId !== connectAttemptIdRef.current) break;
+          const discoveredUrls = buildCandidateEndpoints(pc.ip, pc.port, pc.endpoints);
+          winner = await tryCandidateGroup(discoveredUrls, 2000);
+          if (winner) break;
         }
-      }, 6500);
+      }
 
-      socket.onopen = () => {
-        opened = true;
-        socket.send(JSON.stringify({ type: 'AUTH', secret: cleanSecret }));
-      };
+      if (attemptId !== connectAttemptIdRef.current) {
+        winner?.socket.close();
+        return;
+      }
 
-      socket.onmessage = (e) => {
-        try {
-          const cmd = JSON.parse(e.data);
-          if (cmd.type === 'AUTH_SUCCESS') {
-            authenticated = true;
-            settled = true;
-            clearTimeout(timeoutId);
-            const hostLabel = cmd.pcName ? `${cmd.pcName} (${cleanIp})` : `${cleanIp}:${port}`;
-            const pairing: SavedPairing = {
-              ip: cleanIp,
-              port,
-              secret: cleanSecret,
-              pcName: cmd.pcName,
-            };
-            savedPairingRef.current = pairing;
-            AsyncStorage.setItem(SAVED_PC_STORAGE_KEY, JSON.stringify(pairing)).catch(() => {});
+      if (winner) {
+        const mergedEndpoints = buildCandidateEndpoints(
+          winner.url,
+          port,
+          [...(winner.endpoints || []), ...(extra?.endpoints || []), ...candidates]
+        );
+        const connectedHostIp = winner.url.startsWith('ws://')
+          ? extractHostFromUrl(winner.url)
+          : cleanIp;
 
-            setConnectedHost(hostLabel);
-            setIsConnected(true);
-            setIsConnecting(false);
-            setStatusFeedback(null);
-            setScreen('controller');
-            socket.send(JSON.stringify({ type: 'GET_SHORTCUTS' }));
-          } else if (cmd.type === 'SHORTCUTS') {
-            applyShortcutsList(cmd.shortcuts || []);
-          } else if (cmd.type === 'EXEC_RESULT') {
-            if (cmd.ok) {
-              setStatusFeedback({ text: `✓ ${cmd.command || cmd.keys}` });
-            } else {
-              setStatusFeedback({ text: cmd.error || `Failed: ${cmd.keys}`, isError: true });
-            }
-          } else if (cmd.type === 'SHORTCUT_ERROR') {
-            setStatusFeedback({ text: cmd.error || 'Could not save shortcut', isError: true });
-          }
-        } catch (err: any) {
-          console.error('Error handling message from PC:', err);
-        }
-      };
+        const pairing: SavedPairing = {
+          pcId: winner.pcId || extra?.pcId,
+          ip: connectedHostIp,
+          port,
+          secret: cleanSecret,
+          pcName: winner.pcName || savedPairingRef.current?.pcName,
+          endpoints: mergedEndpoints,
+        };
+        savedPairingRef.current = pairing;
+        setManualIp(pairing.ip);
+        AsyncStorage.setItem(SAVED_PC_STORAGE_KEY, JSON.stringify(pairing)).catch(() => {});
+        attachLiveSocketHandlers(winner.socket, winner.url, pairing);
+        return;
+      }
 
-      socket.onerror = (e: any) => {
-        clearTimeout(timeoutId);
-        if (!settled) {
-          settled = true;
-          const detail = e?.message ? ` (${e.message})` : '';
-          setIsConnecting(false);
-          setIsConnected(false);
-          setError(`Connection failed to ${targetUrl}${detail}. Verify PC app is running and on the same Wi-Fi.`);
-          setScanned(false);
-          if (isAutoReconnect) setScreen('login');
-        }
-      };
-
-      socket.onclose = (e: any) => {
-        clearTimeout(timeoutId);
-        setIsConnecting(false);
-        setIsConnected(false);
-        if (wsRef.current === socket) {
-          wsRef.current = null;
-          setWs(null);
-        }
-        if (!settled) {
-          settled = true;
-          if (opened && !authenticated) {
-            setError('Pairing secret expired or rejected. Please scan the PC QR code again.');
-            if (isAutoReconnect) {
-              AsyncStorage.removeItem(SAVED_PC_STORAGE_KEY).catch(() => {});
-              savedPairingRef.current = null;
-              setScreen('scanner');
-            }
-          } else {
-            const reason = e?.reason ? ` (${e.reason})` : '';
-            setError(`Connection closed before pairing (${targetUrl})${reason}.`);
-            if (isAutoReconnect) setScreen('login');
-          }
-          setScanned(false);
-        } else if (authenticated) {
-          setStatusFeedback({ text: 'Connection lost. Tap status pill to reconnect.', isError: true });
-        }
-      };
-    } catch (e: any) {
       setIsConnecting(false);
       setIsConnected(false);
-      setError(e.message || 'Failed to initialize WebSocket');
+      setError(
+        'Could not reach your PC. Check that FreeDeck PC is running, or enable Cloudflare Tunnel if a VPN/WARP is active.'
+      );
       setScanned(false);
       if (isAutoReconnect) setScreen('login');
+    } catch (err: any) {
+      if (attemptId !== connectAttemptIdRef.current) return;
+      setIsConnecting(false);
+      setIsConnected(false);
+      if (err?.authRejected) {
+        setError('Pairing secret expired or rejected. Please scan the PC QR code again.');
+        if (isAutoReconnect) {
+          AsyncStorage.removeItem(SAVED_PC_STORAGE_KEY).catch(() => {});
+          savedPairingRef.current = null;
+          setScreen('scanner');
+        }
+      } else {
+        setError(err?.message || 'Connection failed.');
+        if (isAutoReconnect) setScreen('login');
+      }
+      setScanned(false);
     }
   };
 
-  // Auto-reconnect on app boot if a PC was previously paired
+  // Load saved Alt+Tab interval and auto-reconnect on app boot
   useEffect(() => {
     let mounted = true;
+    AsyncStorage.getItem(ALTTAB_INTERVAL_STORAGE_KEY)
+      .then((val) => {
+        const parsed = Number(val);
+        if (mounted && (parsed === 200 || parsed === 300 || parsed === 500)) {
+          setAltTabIntervalMs(parsed);
+        }
+      })
+      .catch(() => {});
+
     AsyncStorage.getItem(SAVED_PC_STORAGE_KEY)
       .then((raw) => {
         if (!mounted) return;
@@ -333,7 +675,10 @@ function MainApp() {
               setManualIp(saved.ip);
               setManualPort(String(saved.port));
               setManualSecret(saved.secret);
-              connectToPc(saved.ip, saved.port, saved.secret, true);
+              void connectToPc(saved.ip, saved.port, saved.secret, true, {
+                pcId: saved.pcId,
+                endpoints: saved.endpoints,
+              });
               return;
             }
           } catch {
@@ -348,6 +693,8 @@ function MainApp() {
 
     return () => {
       mounted = false;
+      connectAttemptIdRef.current++;
+      if (altTabTimerRef.current) clearInterval(altTabTimerRef.current);
       wsRef.current?.close();
     };
   }, []);
@@ -382,29 +729,63 @@ function MainApp() {
     return () => sub.remove();
   }, [addModalVisible, screen, editMode, activeFolder, isConnected]);
 
-  // Reconnect automatically when returning to foreground while in controller
+  // Reconnect automatically when returning to foreground while in controller, and release held Alt+Tab on background
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState !== 'active') {
+        stopAltTabHold();
+      }
       if (nextState === 'active' && screen === 'controller') {
         const socket = wsRef.current;
         const saved = savedPairingRef.current;
         if ((!socket || socket.readyState !== WebSocket.OPEN) && saved && !isConnecting) {
-          connectToPc(saved.ip, saved.port, saved.secret, false);
+          void connectToPc(saved.ip, saved.port, saved.secret, false, {
+            pcId: saved.pcId,
+            endpoints: saved.endpoints,
+          });
         }
       }
     });
     return () => sub.remove();
   }, [screen, isConnecting]);
 
+  // Speech recognition event listeners
+  useSpeechRecognitionEvent('result', (event) => {
+    const transcript = event.results?.[0]?.transcript || '';
+    if (transcript) {
+      setVoiceDraft(joinTranscript(speechPrefixRef.current, transcript));
+    }
+  });
+
+  useSpeechRecognitionEvent('error', (event) => {
+    setIsListening(false);
+    if (event.error !== 'aborted' && event.error !== 'no-speech') {
+      setStatusFeedback({
+        text: event.message || `Speech error: ${event.error}`,
+        isError: true,
+      });
+    }
+  });
+
+  useSpeechRecognitionEvent('end', () => {
+    setIsListening(false);
+  });
+
   const processPairingData = (dataString: string) => {
     try {
       const trimmed = dataString.trim();
       const parsed = JSON.parse(trimmed);
-      const { ip, port, secret } = parsed;
-      if (!ip || !port || !secret) {
+      const { pcId, ip, port, secret, endpoints } = parsed;
+      if ((!ip && (!Array.isArray(endpoints) || endpoints.length === 0)) || !secret) {
         throw new Error('QR payload is missing required network parameters.');
       }
-      connectToPc(ip, Number(port) || 8080, secret, false);
+      void connectToPc(
+        ip || endpoints[0],
+        Number(port) || 8080,
+        secret,
+        false,
+        { pcId, endpoints: Array.isArray(endpoints) ? endpoints : undefined }
+      );
     } catch {
       setError('Invalid QR code format. Please scan the code from FreeDeck on your PC.');
       setTimeout(() => setScanned(false), 2500);
@@ -534,10 +915,138 @@ function MainApp() {
     setScreen('scanner');
   };
 
+  const startAltTabHold = () => {
+    const socket = wsRef.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      setStatusFeedback({ text: 'Disconnected — tap status pill to reconnect', isError: true });
+      return;
+    }
+    if (altTabTimerRef.current) {
+      clearInterval(altTabTimerRef.current);
+      altTabTimerRef.current = null;
+    }
+    isAltTabHoldingRef.current = true;
+    setIsAltTabHolding(true);
+    setAltTabStepCount(1);
+    socket.send(JSON.stringify({ type: 'ALT_TAB_START' }));
+
+    altTabTimerRef.current = setInterval(() => {
+      const activeSock = wsRef.current;
+      if (!isAltTabHoldingRef.current || !activeSock || activeSock.readyState !== WebSocket.OPEN) {
+        stopAltTabHold();
+        return;
+      }
+      activeSock.send(JSON.stringify({ type: 'ALT_TAB_NEXT' }));
+      setAltTabStepCount((prev) => prev + 1);
+    }, altTabIntervalMs);
+  };
+
+  const stopAltTabHold = () => {
+    if (altTabTimerRef.current) {
+      clearInterval(altTabTimerRef.current);
+      altTabTimerRef.current = null;
+    }
+    if (!isAltTabHoldingRef.current) return;
+    isAltTabHoldingRef.current = false;
+    setIsAltTabHolding(false);
+    setAltTabStepCount(0);
+    const socket = wsRef.current;
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: 'ALT_TAB_END' }));
+    }
+  };
+
+  const handleSelectAltTabSpeed = (ms: number) => {
+    setAltTabIntervalMs(ms);
+    AsyncStorage.setItem(ALTTAB_INTERVAL_STORAGE_KEY, String(ms)).catch(() => {});
+  };
+
+  const startVoiceRecording = async () => {
+    micPressActiveRef.current = true;
+    if (Platform.OS === 'web') {
+      setStatusFeedback({
+        text: 'Voice recording uses Android Speech Recognition; type in the box to send text on Web.',
+        isError: true,
+      });
+      return;
+    }
+    try {
+      const perm = await ExpoSpeechRecognitionModule.requestPermissionsAsync();
+      if (!perm.granted) {
+        setStatusFeedback({ text: 'Microphone or speech permission denied.', isError: true });
+        return;
+      }
+      if (!micPressActiveRef.current) {
+        return;
+      }
+      speechPrefixRef.current = voiceDraft.trim();
+      setIsListening(true);
+      ExpoSpeechRecognitionModule.start({
+        lang: deviceLocale,
+        interimResults: true,
+        continuous: Platform.OS !== 'android' || Number(Platform.Version) >= 33,
+        addsPunctuation: true,
+      });
+    } catch (err: any) {
+      setIsListening(false);
+      setStatusFeedback({
+        text: err?.message || 'Speech recognition unavailable on this device.',
+        isError: true,
+      });
+    }
+  };
+
+  const stopVoiceRecording = () => {
+    micPressActiveRef.current = false;
+    if (isListening) {
+      try {
+        ExpoSpeechRecognitionModule.stop();
+      } catch {
+        setIsListening(false);
+      }
+    }
+  };
+
+  const handleClearVoiceDraft = () => {
+    speechPrefixRef.current = '';
+    setVoiceDraft('');
+    if (isListening) {
+      try {
+        ExpoSpeechRecognitionModule.abort();
+      } catch {
+        // ignore
+      }
+      setIsListening(false);
+    }
+  };
+
+  const handleSendVoiceDraft = () => {
+    const text = voiceDraft.trim();
+    if (!text) return;
+    const socket = wsRef.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      setStatusFeedback({ text: 'Disconnected — tap status pill to reconnect', isError: true });
+      return;
+    }
+    setIsSendingText(true);
+    socket.send(
+      JSON.stringify({
+        type: 'TYPE_TEXT',
+        id: `voice-${Date.now()}`,
+        text,
+      })
+    );
+    speechPrefixRef.current = '';
+    setVoiceDraft('');
+  };
+
   const handleManualReconnect = () => {
     const saved = savedPairingRef.current;
     if (saved && !isConnecting) {
-      connectToPc(saved.ip, saved.port, saved.secret, false);
+      void connectToPc(saved.ip, saved.port, saved.secret, false, {
+        pcId: saved.pcId,
+        endpoints: saved.endpoints,
+      });
     }
   };
 
@@ -548,7 +1057,7 @@ function MainApp() {
         <Image source={require('./assets/icon.png')} style={styles.brandLogo} />
         <Text style={[styles.title, { textAlign: 'center', marginTop: 18 }]}>FreeDeck</Text>
         <ActivityIndicator size="large" color="#38BDF8" style={{ marginTop: 24 }} />
-        <Text style={styles.loadingText}>Reconnecting to your PC...</Text>
+        <Text style={styles.loadingText}>{connectingStatus || 'Reconnecting to your PC...'}</Text>
         <TouchableOpacity
           style={[styles.secondaryButton, { marginTop: 24 }]}
           onPress={() => {
@@ -641,21 +1150,56 @@ function MainApp() {
         </View>
 
         {scannerMode === 'manual' ? (
-          <ScrollView contentContainerStyle={styles.manualContainer}>
+          <ScrollView contentContainerStyle={styles.manualContainer} keyboardShouldPersistTaps="handled">
             <Text style={styles.manualInstruction}>
-              Enter the IP and Secret shown on your PC screen:
+              Enter the IP or Cloudflare Tunnel URL, or scan your Wi-Fi automatically:
             </Text>
 
-            <Text style={styles.inputLabel}>PC IP Address</Text>
+            {!isWeb ? (
+              <View style={{ marginBottom: 12 }}>
+                <TouchableOpacity
+                  style={styles.wifiScanButton}
+                  disabled={isScanningWifi}
+                  onPress={handleScanWifiForPcs}
+                >
+                  {isScanningWifi ? (
+                    <ActivityIndicator size="small" color="#38BDF8" />
+                  ) : (
+                    <Text style={styles.wifiScanButtonText}>🔍 Find PC on Wi-Fi</Text>
+                  )}
+                </TouchableOpacity>
+                {discoveredPcs.length > 0 ? (
+                  <View style={styles.discoveredList}>
+                    {discoveredPcs.map((pc) => (
+                      <TouchableOpacity
+                        key={`${pc.ip}-${pc.pcId || ''}`}
+                        style={styles.discoveredChip}
+                        onPress={() => {
+                          setManualIp(pc.ip);
+                          setManualPort(String(pc.port || 8080));
+                        }}
+                      >
+                        <Text style={styles.discoveredChipTitle}>
+                          {pc.pcName || 'FreeDeck PC'}
+                        </Text>
+                        <Text style={styles.discoveredChipIp}>{pc.ip}</Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
+
+            <Text style={styles.inputLabel}>PC IP or Tunnel URL</Text>
             <TextInput
               style={styles.textInputSingle}
-              placeholder="e.g. 192.168.1.10"
+              placeholder="e.g. 192.168.1.10 or wss://...trycloudflare.com"
               placeholderTextColor="#5A80A6"
               value={manualIp}
               onChangeText={setManualIp}
               autoCapitalize="none"
               autoCorrect={false}
-              keyboardType="numeric"
+              keyboardType="default"
             />
 
             <Text style={styles.inputLabel}>Port</Text>
@@ -684,10 +1228,10 @@ function MainApp() {
               disabled={isConnecting}
               onPress={() => {
                 if (!manualIp.trim() || !manualSecret.trim()) {
-                  setError('Please enter both the IP address and Secret token.');
+                  setError('Please enter both the IP / Tunnel URL and Secret token.');
                   return;
                 }
-                connectToPc(manualIp, parseInt(manualPort, 10) || 8080, manualSecret, false);
+                void connectToPc(manualIp, parseInt(manualPort, 10) || 8080, manualSecret, false);
               }}
             >
               {isConnecting ? (
@@ -783,8 +1327,12 @@ function MainApp() {
     const activeTheme = activeFolder ? getFolderTheme(activeFolder) : null;
 
     return (
-      <SafeAreaView style={styles.container}>
+      <SafeAreaView style={styles.container} edges={['top', 'left', 'right']}>
         <StatusBar barStyle="light-content" />
+        <KeyboardAvoidingView
+          style={{ flex: 1 }}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        >
         <View style={styles.header}>
           <View style={styles.headerRow}>
             <View style={{ flex: 1, marginRight: 8, flexDirection: 'row', alignItems: 'center', gap: 10 }}>
@@ -805,7 +1353,7 @@ function MainApp() {
                     {isConnected
                       ? connectedHost
                       : isConnecting
-                      ? 'Reconnecting...'
+                      ? connectingStatus
                       : 'Offline (Tap to retry)'}
                   </Text>
                 </TouchableOpacity>
@@ -883,18 +1431,62 @@ function MainApp() {
           </View>
         ) : (
           <View style={styles.quickActionWrap}>
-            <TouchableOpacity
-              activeOpacity={0.65}
-              style={styles.quickAltTabButton}
-              onPress={() => triggerShortcut('Alt + Tab', 'Switch Window', 'quick-alt-tab')}
+            <Pressable
+              onPressIn={startAltTabHold}
+              onPressOut={stopAltTabHold}
+              style={[
+                styles.quickAltTabButton,
+                isAltTabHolding && styles.quickAltTabButtonActive,
+              ]}
             >
-              <Text style={styles.quickAltTabTitle}>⚡ Quick Switch Window</Text>
-              <Text style={styles.quickAltTabBadge}>Alt + Tab</Text>
-            </TouchableOpacity>
+              <View style={{ flex: 1, marginRight: 10 }}>
+                <Text style={styles.quickAltTabTitle}>
+                  {isAltTabHolding
+                    ? `⟳ Holding Alt — Window #${altTabStepCount}`
+                    : '⚡ Quick Switch Window'}
+                </Text>
+                <Text style={styles.quickAltTabHint}>
+                  {isAltTabHolding
+                    ? 'Release finger to select highlighted window'
+                    : `Tap to flip • Hold to cycle every ${altTabIntervalMs}ms`}
+                </Text>
+              </View>
+              <Text
+                style={[
+                  styles.quickAltTabBadge,
+                  isAltTabHolding && { backgroundColor: '#4ADE80' },
+                ]}
+              >
+                {isAltTabHolding ? 'HOLDING' : 'Alt + Tab'}
+              </Text>
+            </Pressable>
+
+            <View style={styles.altTabSpeedRow}>
+              <Text style={styles.altTabSpeedLabel}>Hold speed:</Text>
+              {ALTTAB_SPEED_OPTIONS.map((ms) => {
+                const active = altTabIntervalMs === ms;
+                return (
+                  <TouchableOpacity
+                    key={ms}
+                    onPress={() => handleSelectAltTabSpeed(ms)}
+                    style={[styles.altTabSpeedChip, active && styles.altTabSpeedChipActive]}
+                  >
+                    <Text
+                      style={[
+                        styles.altTabSpeedChipText,
+                        active && styles.altTabSpeedChipTextActive,
+                      ]}
+                    >
+                      {ms}ms
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
           </View>
         )}
 
-        <ScrollView contentContainerStyle={styles.grid}>
+        <ScrollView contentContainerStyle={styles.grid} keyboardShouldPersistTaps="handled">
           {!activeFolder ? (
             <>
               {folders.map((f, idx) => {
@@ -1162,6 +1754,67 @@ function MainApp() {
             </View>
           </View>
         </Modal>
+
+        {/* Bottom-Docked Voice-to-Text Input Bar */}
+        <View style={[styles.voiceDock, { paddingBottom: Math.max(insets.bottom, 10) }]}>
+          {isListening ? (
+            <Text style={styles.voiceListeningHint}>
+              ● Listening ({deviceLocale}) — release mic when done
+            </Text>
+          ) : null}
+          <View style={styles.voiceInputRow}>
+            <TextInput
+              style={styles.voiceTextInput}
+              placeholder={isListening ? 'Listening...' : 'Hold mic to dictate or type text...'}
+              placeholderTextColor={isListening ? '#38BDF8' : '#5A80A6'}
+              value={voiceDraft}
+              onChangeText={setVoiceDraft}
+              multiline
+              maxLength={2000}
+            />
+            {voiceDraft.length > 0 ? (
+              <TouchableOpacity
+                style={styles.voiceClearBtn}
+                onPress={handleClearVoiceDraft}
+                accessibilityLabel="Clear drafted text"
+              >
+                <Text style={styles.voiceClearText}>✕</Text>
+              </TouchableOpacity>
+            ) : null}
+            <Pressable
+              onPressIn={() => {
+                void startVoiceRecording();
+              }}
+              onPressOut={stopVoiceRecording}
+              style={({ pressed }) => [
+                styles.voiceMicBtn,
+                (isListening || pressed) && styles.voiceMicBtnActive,
+              ]}
+              accessibilityLabel="Hold to speak"
+            >
+              <Text style={styles.voiceMicIcon}>{isListening ? '●' : '🎤'}</Text>
+            </Pressable>
+            <TouchableOpacity
+              style={[
+                styles.voiceSendBtn,
+                (!voiceDraft.trim() || !isConnected || isSendingText) &&
+                  styles.voiceSendBtnDisabled,
+              ]}
+              disabled={!voiceDraft.trim() || !isConnected || isSendingText}
+              onPress={handleSendVoiceDraft}
+            >
+              <Text
+                style={[
+                  styles.voiceSendText,
+                  (!voiceDraft.trim() || !isConnected || isSendingText) && { color: '#7FA2C7' },
+                ]}
+              >
+                {isSendingText ? '...' : 'Send'}
+              </Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+        </KeyboardAvoidingView>
       </SafeAreaView>
     );
   };
@@ -1803,5 +2456,166 @@ const styles = StyleSheet.create({
     fontSize: 13,
     color: '#94B3D6',
     fontWeight: '700',
+  },
+  wifiScanButton: {
+    backgroundColor: '#0A2540',
+    borderWidth: 1,
+    borderColor: '#38BDF8',
+    borderRadius: 10,
+    paddingVertical: 11,
+    paddingHorizontal: 14,
+    alignItems: 'center',
+  },
+  wifiScanButtonText: {
+    color: '#E0F2FE',
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  discoveredList: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginTop: 10,
+  },
+  discoveredChip: {
+    backgroundColor: '#09203A',
+    borderWidth: 1,
+    borderColor: '#1DB954',
+    borderRadius: 8,
+    paddingVertical: 6,
+    paddingHorizontal: 10,
+  },
+  discoveredChipTitle: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  discoveredChipIp: {
+    color: '#4ADE80',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  quickAltTabButtonActive: {
+    backgroundColor: '#0E3A5F',
+    borderColor: '#4ADE80',
+  },
+  quickAltTabHint: {
+    color: '#7FA2C7',
+    fontSize: 11,
+    fontWeight: '600',
+    marginTop: 2,
+  },
+  altTabSpeedRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: 6,
+    marginTop: 6,
+  },
+  altTabSpeedLabel: {
+    color: '#7FA2C7',
+    fontSize: 11,
+    fontWeight: '700',
+    marginRight: 2,
+  },
+  altTabSpeedChip: {
+    paddingVertical: 3,
+    paddingHorizontal: 8,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: '#14365C',
+    backgroundColor: '#051324',
+  },
+  altTabSpeedChipActive: {
+    backgroundColor: '#163D66',
+    borderColor: '#38BDF8',
+  },
+  altTabSpeedChipText: {
+    color: '#7FA2C7',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  altTabSpeedChipTextActive: {
+    color: '#FFFFFF',
+  },
+  voiceDock: {
+    backgroundColor: '#09203A',
+    borderTopWidth: 1,
+    borderColor: '#14365C',
+    paddingHorizontal: 14,
+    paddingTop: 10,
+  },
+  voiceListeningHint: {
+    color: '#38BDF8',
+    fontSize: 11,
+    fontWeight: '800',
+    marginBottom: 6,
+  },
+  voiceInputRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    gap: 8,
+  },
+  voiceTextInput: {
+    flex: 1,
+    minHeight: 42,
+    maxHeight: 96,
+    backgroundColor: '#051324',
+    borderWidth: 1,
+    borderColor: '#1E4E79',
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    color: '#FFFFFF',
+    fontSize: 14,
+  },
+  voiceClearBtn: {
+    width: 38,
+    height: 42,
+    borderRadius: 10,
+    backgroundColor: '#3B1219',
+    borderWidth: 1,
+    borderColor: '#EF4444',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  voiceClearText: {
+    color: '#FCA5A5',
+    fontSize: 15,
+    fontWeight: '900',
+  },
+  voiceMicBtn: {
+    width: 44,
+    height: 42,
+    borderRadius: 12,
+    backgroundColor: '#0A2540',
+    borderWidth: 1,
+    borderColor: '#38BDF8',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  voiceMicBtnActive: {
+    backgroundColor: '#7F1D1D',
+    borderColor: '#FF4E45',
+  },
+  voiceMicIcon: {
+    fontSize: 18,
+    color: '#FFFFFF',
+  },
+  voiceSendBtn: {
+    height: 42,
+    paddingHorizontal: 14,
+    borderRadius: 12,
+    backgroundColor: '#38BDF8',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  voiceSendBtnDisabled: {
+    backgroundColor: '#14365C',
+  },
+  voiceSendText: {
+    color: '#07182B',
+    fontSize: 13,
+    fontWeight: '900',
   },
 });

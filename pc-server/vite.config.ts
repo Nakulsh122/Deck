@@ -12,7 +12,7 @@ export default defineConfig({
         vite: {
           build: {
             rolldownOptions: {
-              external: ['@nut-tree-fork/nut-js', 'ws'],
+              external: ['@nut-tree-fork/nut-js', 'ws', 'bonjour-service'],
               output: {
                 format: 'cjs',
               }

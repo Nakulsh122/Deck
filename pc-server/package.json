@@ -49,6 +49,7 @@
   },
   "dependencies": {
     "@nut-tree-fork/nut-js": "^4.2.6",
+    "bonjour-service": "^1.4.4",
     "firebase": "^12.19.0",
     "qrcode.react": "^4.2.0",
     "react": "^19.2.8",

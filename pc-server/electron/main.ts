@@ -1,10 +1,13 @@
-import { app, BrowserWindow, Tray, Menu, ipcMain } from 'electron';
+import { app, BrowserWindow, Tray, Menu, ipcMain, clipboard } from 'electron';
 import path from 'path';
 import fs from 'fs';
 import http from 'http';
+import https from 'https';
 import crypto from 'crypto';
+import { execFile, spawn, type ChildProcess } from 'child_process';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
+import Bonjour from 'bonjour-service';
 import type { Key } from '@nut-tree-fork/nut-js';
 import os from 'os';
 import { DEFAULT_SHORTCUTS } from '../src/utils/presets';
@@ -16,14 +19,69 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const isDev = process.env.VITE_DEV_SERVER_URL !== undefined;
 
+export interface EndpointCandidate {
+  url: string;
+  kind: 'lan' | 'mdns' | 'vpn' | 'tunnel';
+  label: string;
+}
+
+export interface PairingInfo {
+  pcId: string;
+  ip: string;
+  port: number;
+  secret: string;
+  pcName: string;
+  endpoints: string[];
+  endpointDetails: EndpointCandidate[];
+  tunnelUrl: string | null;
+  warpDetected: boolean;
+  warpAdapterName: string | null;
+}
+
+export interface TunnelStatus {
+  state: 'stopped' | 'starting' | 'running' | 'installing' | 'error';
+  cloudflaredInstalled: boolean;
+  cloudflaredPath: string | null;
+  tunnelUrl: string | null;
+  mode: 'quick' | 'named' | null;
+  warpDetected: boolean;
+  warpAdapterName: string | null;
+  error?: string;
+  downloadProgress?: number;
+}
+
+interface PairingStore {
+  pcId?: string;
+  secret?: string;
+  tunnelToken?: string;
+  namedHostname?: string;
+}
+
 let mainWindow: Electron.BrowserWindow | null = null;
 let tray: Electron.Tray | null = null;
 let httpServer: http.Server | null = null;
 let uiServer: http.Server | null = null;
 let uiPort: number | null = null;
 let wss: WebSocketServer | null = null;
+let bonjourInstance: Bonjour | null = null;
 let expectedSecret: string | null = null;
-let pairingInfo: { ip: string; port: number; secret: string; pcName: string } | null = null;
+let persistentPcId: string | null = null;
+let pairingInfo: PairingInfo | null = null;
+let networkWatchTimer: NodeJS.Timeout | null = null;
+
+// Cloudflare tunnel state
+let cloudflaredProcess: ChildProcess | null = null;
+let activeTunnelUrl: string | null = null;
+let activeTunnelMode: 'quick' | 'named' | null = null;
+let tunnelState: TunnelStatus['state'] = 'stopped';
+let tunnelError: string | undefined;
+let tunnelDownloadProgress: number | undefined;
+let cloudflaredCachedPath: string | null | undefined;
+let warpStatusCache: { detected: boolean; adapterName: string | null; checkedAt: number } = {
+  detected: false,
+  adapterName: null,
+  checkedAt: 0,
+};
 
 function resolveAssetPath(filename: string): string {
   const candidates = [
@@ -45,27 +103,32 @@ function getShortcutsFilePath(): string {
   return path.join(app.getPath('userData'), 'shortcuts.json');
 }
 
-function loadSavedSecret(): string | null {
+function getManagedCloudflaredPath(): string {
+  return path.join(app.getPath('userData'), 'bin', process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared');
+}
+
+function loadPairingStore(): PairingStore {
   try {
     const file = getPairingFilePath();
     if (fs.existsSync(file)) {
       const data = JSON.parse(fs.readFileSync(file, 'utf-8'));
-      if (typeof data?.secret === 'string' && data.secret.length >= 6) {
-        return data.secret;
+      if (data && typeof data === 'object') {
+        return data as PairingStore;
       }
     }
   } catch (err) {
-    console.error('Failed to read saved pairing secret:', err);
+    console.error('Failed to read saved pairing config:', err);
   }
-  return null;
+  return {};
 }
 
-function saveSecret(secret: string) {
+function savePairingStore(patch: Partial<PairingStore>) {
   try {
     fs.mkdirSync(app.getPath('userData'), { recursive: true });
-    fs.writeFileSync(getPairingFilePath(), JSON.stringify({ secret }, null, 2));
+    const current = loadPairingStore();
+    fs.writeFileSync(getPairingFilePath(), JSON.stringify({ ...current, ...patch }, null, 2));
   } catch (err) {
-    console.error('Failed to persist pairing secret:', err);
+    console.error('Failed to persist pairing config:', err);
   }
 }
 
@@ -73,18 +136,475 @@ function generateSecret(): string {
   return crypto.randomBytes(6).toString('hex');
 }
 
-function ensurePairingInfo(forceNewSecret = false) {
-  const ip = getLocalIp();
+function isTailscaleOrCgnat(ip: string): boolean {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4) return false;
+  return parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127;
+}
+
+function detectNetworkSnapshot() {
+  const interfaces = os.networkInterfaces();
+  const lanCandidates: { name: string; address: string; score: number }[] = [];
+  const vpnCandidates: { name: string; address: string; label: string }[] = [];
+  const warpRegex = /(cloudflare.*warp|\bwarp\b)/i;
+  const ignoreVirtualRegex = /(virtual|vmware|vbox|hyper-v|docker|wsl|vethernet|loopback|isatap|teredo)/i;
+  const vpnRegex = /(tailscale|zerotier|wireguard|wg\d|openvpn|tun|tap|vpn)/i;
+  const wifiEthRegex = /(wi-fi|wlan|wireless|ethernet|eth|en0|en1)/i;
+
+  let warpDetected = false;
+  let warpAdapterName: string | null = null;
+
+  for (const name in interfaces) {
+    const iface = interfaces[name];
+    if (!iface) continue;
+
+    if (warpRegex.test(name)) {
+      const hasNonInternal = iface.some((a) => !a.internal);
+      if (hasNonInternal) {
+        warpDetected = true;
+        warpAdapterName = name;
+      }
+    }
+
+    for (const alias of iface) {
+      if (alias.family !== 'IPv4' || alias.internal || alias.address === '127.0.0.1') {
+        continue;
+      }
+
+      if (warpRegex.test(name) || alias.address === '172.16.0.2') {
+        warpDetected = true;
+        if (!warpAdapterName) warpAdapterName = name;
+        continue;
+      }
+
+      if (vpnRegex.test(name) || isTailscaleOrCgnat(alias.address)) {
+        vpnCandidates.push({
+          name,
+          address: alias.address,
+          label: isTailscaleOrCgnat(alias.address) ? `Tailscale (${alias.address})` : `${name} (${alias.address})`,
+        });
+        continue;
+      }
+
+      if (ignoreVirtualRegex.test(name)) {
+        continue;
+      }
+
+      let score = 0;
+      if (wifiEthRegex.test(name)) score += 100;
+      if (alias.address.startsWith('192.168.') || alias.address.startsWith('10.')) score += 50;
+      if (alias.address.startsWith('172.')) score += 25;
+      lanCandidates.push({ name, address: alias.address, score });
+    }
+  }
+
+  lanCandidates.sort((a, b) => b.score - a.score);
+
+  if (!warpDetected && warpStatusCache.detected) {
+    warpDetected = true;
+    warpAdapterName = warpStatusCache.adapterName;
+  }
+
   const port = 8080;
-  const pcName = os.hostname();
-  let secret = forceNewSecret ? null : (pairingInfo?.secret || loadSavedSecret());
-  if (!secret) {
+  const endpointDetails: EndpointCandidate[] = [];
+  const seen = new Set<string>();
+
+  const pushCandidate = (url: string, kind: EndpointCandidate['kind'], label: string) => {
+    if (!seen.has(url)) {
+      seen.add(url);
+      endpointDetails.push({ url, kind, label });
+    }
+  };
+
+  for (const lan of lanCandidates) {
+    pushCandidate(`ws://${lan.address}:${port}`, 'lan', `${lan.name} (${lan.address})`);
+  }
+
+  const rawHost = os.hostname().trim();
+  const safeHost = rawHost.replace(/\.local$/i, '').replace(/\s+/g, '-');
+  if (safeHost) {
+    pushCandidate(`ws://${safeHost}.local:${port}`, 'mdns', `mDNS (${safeHost}.local)`);
+  }
+
+  for (const vpn of vpnCandidates) {
+    pushCandidate(`ws://${vpn.address}:${port}`, 'vpn', vpn.label);
+  }
+
+  if (activeTunnelUrl) {
+    pushCandidate(activeTunnelUrl, 'tunnel', 'Cloudflare Tunnel (wss)');
+  }
+
+  const primaryIp = lanCandidates[0]?.address || vpnCandidates[0]?.address || '127.0.0.1';
+
+  return {
+    primaryIp,
+    port,
+    endpoints: endpointDetails.map((e) => e.url),
+    endpointDetails,
+    warpDetected,
+    warpAdapterName,
+  };
+}
+
+function refreshWarpCliStatus(): Promise<void> {
+  const now = Date.now();
+  if (now - warpStatusCache.checkedAt < 10000) return Promise.resolve();
+  return new Promise((resolve) => {
+    execFile('warp-cli', ['status'], { timeout: 2000 }, (err, stdout) => {
+      warpStatusCache.checkedAt = Date.now();
+      if (!err && typeof stdout === 'string') {
+        const connected = /status update:\s*connected/i.test(stdout) || /connected/i.test(stdout);
+        const disconnected = /disconnected/i.test(stdout);
+        if (connected && !disconnected) {
+          warpStatusCache.detected = true;
+          warpStatusCache.adapterName = warpStatusCache.adapterName || 'Cloudflare WARP';
+        } else if (disconnected) {
+          warpStatusCache.detected = false;
+          warpStatusCache.adapterName = null;
+        }
+      }
+      resolve();
+    });
+  });
+}
+
+function ensurePairingInfo(forceNewSecret = false): PairingInfo {
+  const store = loadPairingStore();
+  let dirty = false;
+
+  let pcId = persistentPcId || store.pcId;
+  if (!pcId || typeof pcId !== 'string') {
+    pcId = crypto.randomUUID();
+    dirty = true;
+  }
+  persistentPcId = pcId;
+
+  let secret = forceNewSecret ? null : (expectedSecret || store.secret || null);
+  if (!secret || secret.length < 6) {
     secret = generateSecret();
-    saveSecret(secret);
+    dirty = true;
   }
   expectedSecret = secret;
-  pairingInfo = { ip, port, secret, pcName };
+
+  if (dirty) {
+    savePairingStore({ pcId, secret });
+  }
+
+  const snap = detectNetworkSnapshot();
+  pairingInfo = {
+    pcId,
+    ip: snap.primaryIp,
+    port: snap.port,
+    secret,
+    pcName: os.hostname(),
+    endpoints: snap.endpoints,
+    endpointDetails: snap.endpointDetails,
+    tunnelUrl: activeTunnelUrl,
+    warpDetected: snap.warpDetected,
+    warpAdapterName: snap.warpAdapterName,
+  };
   return pairingInfo;
+}
+
+function findCloudflaredPath(forceRefresh = false): string | null {
+  if (!forceRefresh && cloudflaredCachedPath !== undefined) {
+    if (cloudflaredCachedPath && fs.existsSync(cloudflaredCachedPath)) {
+      return cloudflaredCachedPath;
+    }
+  }
+
+  const candidates = [
+    getManagedCloudflaredPath(),
+    'C:\\Program Files (x86)\\cloudflared\\cloudflared.exe',
+    'C:\\Program Files\\cloudflared\\cloudflared.exe',
+    '/usr/local/bin/cloudflared',
+    '/opt/homebrew/bin/cloudflared',
+  ];
+
+  for (const c of candidates) {
+    if (c && fs.existsSync(c)) {
+      cloudflaredCachedPath = c;
+      return c;
+    }
+  }
+
+  const pathEnv = process.env.PATH || '';
+  const pathDirs = pathEnv.split(path.delimiter).filter(Boolean);
+  const binName = process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared';
+  for (const dir of pathDirs) {
+    const full = path.join(dir, binName);
+    if (fs.existsSync(full)) {
+      cloudflaredCachedPath = full;
+      return full;
+    }
+  }
+
+  cloudflaredCachedPath = null;
+  return null;
+}
+
+function getTunnelStatusPayload(): TunnelStatus {
+  const cfPath = findCloudflaredPath();
+  const snap = detectNetworkSnapshot();
+  return {
+    state: tunnelState,
+    cloudflaredInstalled: Boolean(cfPath),
+    cloudflaredPath: cfPath,
+    tunnelUrl: activeTunnelUrl,
+    mode: activeTunnelMode,
+    warpDetected: snap.warpDetected,
+    warpAdapterName: snap.warpAdapterName,
+    error: tunnelError,
+    downloadProgress: tunnelDownloadProgress,
+  };
+}
+
+function broadcastPairingAndTunnel() {
+  const info = ensurePairingInfo();
+  const status = getTunnelStatusPayload();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('pairing-info', info);
+    mainWindow.webContents.send('tunnel-status', status);
+  }
+}
+
+function downloadFileWithRedirects(url: string, destPath: string, onProgress: (pct: number) => void, redirects = 0): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (redirects > 5) {
+      reject(new Error('Too many redirects while downloading cloudflared'));
+      return;
+    }
+    const client = url.startsWith('http://') ? http : https;
+    const req = client.get(
+      url,
+      { headers: { 'User-Agent': 'FreeDeck-PC-Server' } },
+      (res) => {
+        if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          res.resume();
+          downloadFileWithRedirects(res.headers.location, destPath, onProgress, redirects + 1)
+            .then(resolve)
+            .catch(reject);
+          return;
+        }
+        if (res.statusCode !== 200) {
+          res.resume();
+          reject(new Error(`Download failed with HTTP ${res.statusCode}`));
+          return;
+        }
+
+        const total = Number(res.headers['content-length'] || 0);
+        let received = 0;
+        const fileStream = fs.createWriteStream(destPath);
+
+        res.on('data', (chunk: Buffer) => {
+          received += chunk.length;
+          if (total > 0) {
+            onProgress(Math.min(99, Math.round((received / total) * 100)));
+          }
+        });
+
+        res.pipe(fileStream);
+        fileStream.on('finish', () => {
+          fileStream.close(() => {
+            onProgress(100);
+            resolve();
+          });
+        });
+        fileStream.on('error', (err) => {
+          fileStream.close(() => reject(err));
+        });
+      }
+    );
+    req.on('error', reject);
+  });
+}
+
+async function installCloudflaredBinary(): Promise<TunnelStatus> {
+  if (tunnelState === 'installing') return getTunnelStatusPayload();
+
+  const existing = findCloudflaredPath(true);
+  if (existing) {
+    return getTunnelStatusPayload();
+  }
+
+  if (process.platform !== 'win32') {
+    tunnelState = 'error';
+    tunnelError = 'Automatic download is currently supported on Windows; please install cloudflared manually.';
+    broadcastPairingAndTunnel();
+    return getTunnelStatusPayload();
+  }
+
+  const targetPath = getManagedCloudflaredPath();
+  const tempPath = `${targetPath}.tmp`;
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+
+  tunnelState = 'installing';
+  tunnelError = undefined;
+  tunnelDownloadProgress = 0;
+  broadcastPairingAndTunnel();
+
+  try {
+    const downloadUrl = 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe';
+    let lastBroadcastPct = -1;
+    await downloadFileWithRedirects(downloadUrl, tempPath, (pct) => {
+      tunnelDownloadProgress = pct;
+      if (pct !== lastBroadcastPct && (pct === 100 || pct - lastBroadcastPct >= 5)) {
+        lastBroadcastPct = pct;
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('tunnel-status', getTunnelStatusPayload());
+        }
+      }
+    });
+    fs.renameSync(tempPath, targetPath);
+    cloudflaredCachedPath = targetPath;
+    tunnelState = 'stopped';
+    tunnelDownloadProgress = undefined;
+    broadcastPairingAndTunnel();
+    return getTunnelStatusPayload();
+  } catch (err: any) {
+    try {
+      if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+    } catch {
+      // ignore cleanup error
+    }
+    tunnelState = 'error';
+    tunnelDownloadProgress = undefined;
+    tunnelError = err?.message || 'Failed to download cloudflared';
+    broadcastPairingAndTunnel();
+    return getTunnelStatusPayload();
+  }
+}
+
+function stopCloudflareTunnel(): TunnelStatus {
+  if (cloudflaredProcess) {
+    try {
+      cloudflaredProcess.kill();
+    } catch {
+      // ignore
+    }
+    cloudflaredProcess = null;
+  }
+  activeTunnelUrl = null;
+  activeTunnelMode = null;
+  tunnelState = 'stopped';
+  tunnelError = undefined;
+  broadcastPairingAndTunnel();
+  return getTunnelStatusPayload();
+}
+
+function normalizeWssUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (/^wss:\/\//i.test(trimmed)) return trimmed;
+  if (/^https:\/\//i.test(trimmed)) return trimmed.replace(/^https:\/\//i, 'wss://');
+  if (/^http:\/\//i.test(trimmed)) return trimmed.replace(/^http:\/\//i, 'ws://');
+  return `wss://${trimmed}`;
+}
+
+async function startCloudflareTunnel(options?: { token?: string; namedHostname?: string }): Promise<TunnelStatus> {
+  const cfPath = findCloudflaredPath(true);
+  if (!cfPath) {
+    tunnelState = 'error';
+    tunnelError = 'cloudflared is not installed yet. Click Install cloudflared first.';
+    broadcastPairingAndTunnel();
+    return getTunnelStatusPayload();
+  }
+
+  stopCloudflareTunnel();
+
+  const token = options?.token?.trim() || '';
+  const namedHostname = options?.namedHostname?.trim() || '';
+  if (token) {
+    savePairingStore({ tunnelToken: token, namedHostname });
+  }
+
+  tunnelState = 'starting';
+  tunnelError = undefined;
+  activeTunnelMode = token ? 'named' : 'quick';
+  activeTunnelUrl = token && namedHostname ? normalizeWssUrl(namedHostname) : null;
+  broadcastPairingAndTunnel();
+
+  const args = token
+    ? ['tunnel', '--no-autoupdate', 'run', '--token', token]
+    : ['tunnel', '--no-autoupdate', '--url', 'http://127.0.0.1:8080'];
+
+  return new Promise((resolve) => {
+    let resolved = false;
+    const finishOnce = () => {
+      if (!resolved) {
+        resolved = true;
+        resolve(getTunnelStatusPayload());
+      }
+    };
+
+    const child = spawn(cfPath, args, { windowsHide: true });
+    cloudflaredProcess = child;
+
+    const timeoutId = setTimeout(() => {
+      if (tunnelState === 'starting') {
+        if (activeTunnelMode === 'named' && activeTunnelUrl) {
+          tunnelState = 'running';
+          broadcastPairingAndTunnel();
+        } else {
+          tunnelError = 'Timed out waiting for Cloudflare Tunnel URL.';
+        }
+        finishOnce();
+      }
+    }, 18000);
+
+    const handleLog = (chunk: Buffer) => {
+      const text = chunk.toString();
+      if (activeTunnelMode === 'quick') {
+        const match = text.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
+        if (match) {
+          activeTunnelUrl = match[0].replace(/^https:\/\//i, 'wss://');
+          tunnelState = 'running';
+          tunnelError = undefined;
+          clearTimeout(timeoutId);
+          broadcastPairingAndTunnel();
+          finishOnce();
+        }
+      } else {
+        if (/Registered tunnel connection/i.test(text) || /Connection .* registered/i.test(text)) {
+          tunnelState = 'running';
+          tunnelError = undefined;
+          clearTimeout(timeoutId);
+          broadcastPairingAndTunnel();
+          finishOnce();
+        }
+      }
+    };
+
+    child.stdout?.on('data', handleLog);
+    child.stderr?.on('data', handleLog);
+
+    child.on('error', (err) => {
+      clearTimeout(timeoutId);
+      if (cloudflaredProcess === child) {
+        cloudflaredProcess = null;
+      }
+      activeTunnelUrl = null;
+      tunnelState = 'error';
+      tunnelError = err?.message || 'Failed to launch cloudflared';
+      broadcastPairingAndTunnel();
+      finishOnce();
+    });
+
+    child.on('exit', (code) => {
+      clearTimeout(timeoutId);
+      if (cloudflaredProcess === child) {
+        cloudflaredProcess = null;
+        activeTunnelUrl = null;
+        if (tunnelState !== 'stopped') {
+          tunnelState = code && code !== 0 ? 'error' : 'stopped';
+          if (code && code !== 0 && !tunnelError) {
+            tunnelError = `cloudflared exited with code ${code}`;
+          }
+          broadcastPairingAndTunnel();
+        }
+      }
+      finishOnce();
+    });
+  });
 }
 
 function loadSavedShortcuts(): Shortcut[] {
@@ -107,32 +627,6 @@ function saveLocalShortcuts(list: Shortcut[]) {
   } catch (err) {
     console.error('Failed to persist local shortcuts:', err);
   }
-}
-
-function getLocalIp(): string {
-  const interfaces = os.networkInterfaces();
-  const candidates: { name: string; address: string; score: number }[] = [];
-  const virtualRegex = /(warp|cloudflare|vpn|virtual|vmware|vbox|hyper-v|tap|tun|docker|wsl)/i;
-  const wifiEthRegex = /(wi-fi|wlan|wireless|ethernet|eth|en0|en1)/i;
-
-  for (const name in interfaces) {
-    const iface = interfaces[name];
-    if (!iface) continue;
-    for (let i = 0; i < iface.length; i++) {
-      const alias = iface[i];
-      if (alias.family === 'IPv4' && !alias.internal && alias.address !== '127.0.0.1') {
-        let score = 0;
-        if (wifiEthRegex.test(name)) score += 100;
-        if (virtualRegex.test(name)) score -= 100;
-        if (alias.address.startsWith('192.168.') || alias.address.startsWith('10.')) score += 50;
-        candidates.push({ name, address: alias.address, score });
-      }
-    }
-  }
-
-  candidates.sort((a, b) => b.score - a.score);
-  console.log('Selected local IP candidate:', candidates[0]);
-  return candidates[0]?.address || '127.0.0.1';
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -198,11 +692,38 @@ function startLocalUiServer(): Promise<number> {
   return serveOnPort(47832).catch(() => serveOnPort(0));
 }
 
+function startNetworkWatcher() {
+  if (networkWatchTimer) return;
+  let lastSnapshotKey = '';
+  networkWatchTimer = setInterval(async () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    await refreshWarpCliStatus();
+    const info = ensurePairingInfo();
+    const key = JSON.stringify({
+      endpoints: info.endpoints,
+      warpDetected: info.warpDetected,
+    });
+    if (key !== lastSnapshotKey) {
+      lastSnapshotKey = key;
+      mainWindow.webContents.send('pairing-info', info);
+      mainWindow.webContents.send('tunnel-status', getTunnelStatusPayload());
+    }
+  }, 8000);
+}
+
+function stopNetworkWatcher() {
+  if (networkWatchTimer) {
+    clearInterval(networkWatchTimer);
+    networkWatchTimer = null;
+  }
+}
+
 async function openMainWindow() {
   if (mainWindow && !mainWindow.isDestroyed()) {
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.show();
     mainWindow.focus();
+    broadcastPairingAndTunnel();
     return;
   }
 
@@ -242,20 +763,21 @@ async function openMainWindow() {
 
   mainWindow.setMenu(null);
 
-  mainWindow.on('ready-to-show', () => {
+  mainWindow.on('ready-to-show', async () => {
     mainWindow?.show();
-    const info = ensurePairingInfo();
-    mainWindow?.webContents.send('pairing-info', info);
+    await refreshWarpCliStatus();
+    broadcastPairingAndTunnel();
+    startNetworkWatcher();
   });
 
   mainWindow.webContents.on('did-finish-load', () => {
-    const info = ensurePairingInfo();
-    mainWindow?.webContents.send('pairing-info', info);
+    broadcastPairingAndTunnel();
     mainWindow?.webContents.send('shortcuts-updated', currentShortcuts);
     mainWindow?.webContents.send('clients-changed', authenticatedClients.size);
   });
 
   mainWindow.on('closed', () => {
+    stopNetworkWatcher();
     mainWindow = null;
     if (uiServer) {
       uiServer.close();
@@ -270,6 +792,12 @@ let pendingCloudSync = false;
 const authenticatedClients = new Set<WebSocket>();
 let nutModulePromise: Promise<typeof import('@nut-tree-fork/nut-js')> | null = null;
 
+// Sequential keyboard execution queue & Alt+Tab hold watchdog
+let keyboardQueue: Promise<unknown> = Promise.resolve();
+let altTabOwner: WebSocket | null = null;
+let altTabWatchdog: NodeJS.Timeout | null = null;
+const ALT_TAB_WATCHDOG_MS = 2500;
+
 function getNutModule() {
   if (!nutModulePromise) {
     nutModulePromise = import('@nut-tree-fork/nut-js').then((mod) => {
@@ -278,6 +806,37 @@ function getNutModule() {
     });
   }
   return nutModulePromise;
+}
+
+function enqueueKeyboardTask<T>(task: () => Promise<T>): Promise<T> {
+  const run = keyboardQueue.then(task, task);
+  keyboardQueue = run.catch(() => {});
+  return run;
+}
+
+function clearAltTabWatchdog() {
+  if (altTabWatchdog) {
+    clearTimeout(altTabWatchdog);
+    altTabWatchdog = null;
+  }
+}
+
+async function releaseAltIfHeld() {
+  clearAltTabWatchdog();
+  if (!altTabOwner) return;
+  altTabOwner = null;
+  const nut = await getNutModule();
+  await nut.keyboard.releaseKey(nut.Key.LeftAlt);
+}
+
+function resetAltTabWatchdog(owner: WebSocket) {
+  clearAltTabWatchdog();
+  altTabWatchdog = setTimeout(() => {
+    if (altTabOwner === owner) {
+      console.warn('[AltTab] Watchdog expired — releasing LeftAlt safely.');
+      void enqueueKeyboardTask(() => releaseAltIfHeld());
+    }
+  }, ALT_TAB_WATCHDOG_MS);
 }
 
 function broadcastShortcuts() {
@@ -452,13 +1011,56 @@ function parseKeysToNutKeys(keysStr: string, KeyEnum: typeof Key): Key[] {
 }
 
 async function executeKeyShortcut(keysStr: string) {
-  const nut = await getNutModule();
-  const keys = parseKeysToNutKeys(keysStr, nut.Key);
-  await nut.keyboard.type(...keys);
+  return enqueueKeyboardTask(async () => {
+    await releaseAltIfHeld();
+    const nut = await getNutModule();
+    const keys = parseKeysToNutKeys(keysStr, nut.Key);
+    await nut.keyboard.type(...keys);
+  });
 }
 
-ipcMain.handle('get-pairing-info', () => {
+async function pasteTextToPc(text: string) {
+  return enqueueKeyboardTask(async () => {
+    await releaseAltIfHeld();
+    const previousText = clipboard.readText();
+    clipboard.writeText(text);
+    const nut = await getNutModule();
+    await nut.keyboard.type(nut.Key.LeftControl, nut.Key.V);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    if (clipboard.readText() === text) {
+      clipboard.writeText(previousText);
+    }
+  });
+}
+
+ipcMain.handle('get-pairing-info', async () => {
+  await refreshWarpCliStatus();
   return ensurePairingInfo();
+});
+
+ipcMain.handle('get-tunnel-config', () => {
+  const store = loadPairingStore();
+  return {
+    tunnelToken: store.tunnelToken || '',
+    namedHostname: store.namedHostname || '',
+  };
+});
+
+ipcMain.handle('get-tunnel-status', async () => {
+  await refreshWarpCliStatus();
+  return getTunnelStatusPayload();
+});
+
+ipcMain.handle('install-cloudflared', async () => {
+  return installCloudflaredBinary();
+});
+
+ipcMain.handle('start-tunnel', async (_event, options?: { token?: string; namedHostname?: string }) => {
+  return startCloudflareTunnel(options);
+});
+
+ipcMain.handle('stop-tunnel', () => {
+  return stopCloudflareTunnel();
 });
 
 ipcMain.handle('regenerate-secret', () => {
@@ -490,11 +1092,11 @@ ipcMain.handle('consume-pending-cloud-sync', () => {
   return wasPending;
 });
 
-ipcMain.on('set-uid', (event, secret) => {
+ipcMain.on('set-uid', (_event, secret) => {
   expectedSecret = secret;
 });
 
-ipcMain.on('sync-shortcuts', (event, list) => {
+ipcMain.on('sync-shortcuts', (_event, list) => {
   if (Array.isArray(list)) {
     updateShortcuts(list, false);
   }
@@ -502,28 +1104,64 @@ ipcMain.on('sync-shortcuts', (event, list) => {
 
 function setupTray() {
   tray = new Tray(resolveAssetPath('tray_icon.png'));
-  
+
   const contextMenu = Menu.buildFromTemplate([
     { label: 'Open FreeDeck', click: () => { void openMainWindow(); } },
-    { label: 'Quit', click: () => {
-      app.isQuitting = true;
-      app.quit();
-    }}
+    {
+      label: 'Quit',
+      click: () => {
+        app.isQuitting = true;
+        app.quit();
+      },
+    },
   ]);
-  
+
   tray.setToolTip('FreeDeck PC Server');
   tray.setContextMenu(contextMenu);
-  
+
   tray.on('click', () => {
     void openMainWindow();
   });
 }
 
+function setupMdns() {
+  try {
+    const info = ensurePairingInfo();
+    bonjourInstance = new Bonjour();
+    bonjourInstance.publish({
+      name: `FreeDeck-${os.hostname()}`,
+      type: 'freedeck',
+      protocol: 'tcp',
+      port: 8080,
+      txt: {
+        pcId: info.pcId,
+        pcName: os.hostname(),
+      },
+    });
+    console.log(`[FreeDeck] mDNS advertised _freedeck._tcp on port 8080 (pcId=${info.pcId})`);
+  } catch (err) {
+    console.warn('[FreeDeck] mDNS advertisement skipped:', err);
+  }
+}
+
 function setupWebSocket() {
   httpServer = http.createServer((req, res) => {
     if (req.url === '/health') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, app: 'FreeDeck', pcName: os.hostname(), port: 8080 }));
+      const info = ensurePairingInfo();
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Access-Control-Allow-Origin': '*',
+      });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          app: 'FreeDeck',
+          pcId: info.pcId,
+          pcName: info.pcName,
+          port: 8080,
+          endpoints: info.endpoints,
+        })
+      );
       return;
     }
     res.writeHead(200, { 'Content-Type': 'text/plain' });
@@ -531,7 +1169,7 @@ function setupWebSocket() {
   });
 
   wss = new WebSocketServer({ server: httpServer });
-  
+
   wss.on('connection', (ws, req) => {
     const clientIp = req.socket.remoteAddress;
     console.log(`[WebSocket] Incoming connection from ${clientIp}. Waiting for authentication...`);
@@ -546,15 +1184,23 @@ function setupWebSocket() {
             authenticated = true;
             authenticatedClients.add(ws);
             notifyClientCount();
+            const info = ensurePairingInfo();
             console.log(`[WebSocket] Client ${clientIp} authenticated securely!`);
-            ws.send(JSON.stringify({ type: 'AUTH_SUCCESS', pcName: os.hostname() }));
+            ws.send(
+              JSON.stringify({
+                type: 'AUTH_SUCCESS',
+                pcName: info.pcName,
+                pcId: info.pcId,
+                endpoints: info.endpoints,
+              })
+            );
           } else {
             console.log(`[WebSocket] Client ${clientIp} authentication failed. Closing connection.`);
             ws.close(4003, 'Invalid pairing secret');
           }
           return;
         }
-        
+
         if (cmd.type === 'GET_SHORTCUTS') {
           console.log(`[WebSocket] Sending ${currentShortcuts.length} shortcuts to client.`);
           ws.send(JSON.stringify({ type: 'SHORTCUTS', shortcuts: currentShortcuts }));
@@ -580,27 +1226,69 @@ function setupWebSocket() {
             console.log('[WebSocket] Deleted shortcut from phone:', targetId);
             updateShortcuts(currentShortcuts.filter((s) => s.id !== targetId), true);
           }
+        } else if (cmd.type === 'ALT_TAB_START' || cmd.type === 'ALT_TAB_NEXT') {
+          await enqueueKeyboardTask(async () => {
+            const nut = await getNutModule();
+            if (altTabOwner !== ws) {
+              if (altTabOwner) await releaseAltIfHeld();
+              await nut.keyboard.pressKey(nut.Key.LeftAlt);
+              altTabOwner = ws;
+            }
+            await nut.keyboard.type(nut.Key.Tab);
+            resetAltTabWatchdog(ws);
+          });
+        } else if (cmd.type === 'ALT_TAB_END') {
+          await enqueueKeyboardTask(async () => {
+            if (altTabOwner === ws) {
+              await releaseAltIfHeld();
+            }
+          });
+        } else if (cmd.type === 'TYPE_TEXT') {
+          const text = typeof cmd.text === 'string' ? cmd.text : '';
+          if (!text.trim()) {
+            ws.send(JSON.stringify({ type: 'EXEC_RESULT', ok: false, id: cmd.id, command: 'Voice Text', error: 'Empty text' }));
+            return;
+          }
+          try {
+            await pasteTextToPc(text);
+            ws.send(JSON.stringify({ type: 'EXEC_RESULT', ok: true, id: cmd.id, command: 'Sent voice text' }));
+          } catch (pasteErr: any) {
+            console.error('[WebSocket] Text paste failed:', pasteErr);
+            ws.send(
+              JSON.stringify({
+                type: 'EXEC_RESULT',
+                ok: false,
+                id: cmd.id,
+                command: 'Sent voice text',
+                error: pasteErr?.message || 'Failed to paste text on PC',
+              })
+            );
+          }
         } else if (cmd.type === 'KEY_PRESS') {
           console.log('[WebSocket] Executing shortcut:', cmd.keys, cmd.command);
           try {
             await executeKeyShortcut(cmd.keys);
-            ws.send(JSON.stringify({
-              type: 'EXEC_RESULT',
-              ok: true,
-              id: cmd.id,
-              keys: cmd.keys,
-              command: cmd.command,
-            }));
+            ws.send(
+              JSON.stringify({
+                type: 'EXEC_RESULT',
+                ok: true,
+                id: cmd.id,
+                keys: cmd.keys,
+                command: cmd.command,
+              })
+            );
           } catch (execErr: any) {
             console.error('[WebSocket] Shortcut execution failed:', execErr);
-            ws.send(JSON.stringify({
-              type: 'EXEC_RESULT',
-              ok: false,
-              id: cmd.id,
-              keys: cmd.keys,
-              command: cmd.command,
-              error: execErr?.message || 'Failed to execute key shortcut',
-            }));
+            ws.send(
+              JSON.stringify({
+                type: 'EXEC_RESULT',
+                ok: false,
+                id: cmd.id,
+                keys: cmd.keys,
+                command: cmd.command,
+                error: execErr?.message || 'Failed to execute key shortcut',
+              })
+            );
           }
         }
       } catch (e) {
@@ -609,6 +1297,9 @@ function setupWebSocket() {
     });
 
     ws.on('close', () => {
+      if (altTabOwner === ws) {
+        void enqueueKeyboardTask(() => releaseAltIfHeld());
+      }
       if (authenticatedClients.delete(ws)) {
         notifyClientCount();
       }
@@ -635,21 +1326,34 @@ if (!gotTheLock) {
 
   app.whenReady().then(async () => {
     currentShortcuts = loadSavedShortcuts();
-    if (!isDev) {
+    if (!isDev && app.isPackaged) {
       app.setLoginItemSettings({
         openAtLogin: true,
         path: app.getPath('exe'),
         args: ['--minimized'],
       });
     }
-    try { setupTray(); } catch(e) { console.error('Tray setup failed', e); }
+    try { setupTray(); } catch (e) { console.error('Tray setup failed', e); }
     setupWebSocket();
-    if (!process.argv.includes('--minimized')) {
+    setupMdns();
+    // Start quietly in the background (system tray); open window only when --show is passed,
+    // tray icon is clicked, or a second instance is launched.
+    if (process.argv.includes('--show')) {
       await openMainWindow();
     }
   });
 
   app.on('will-quit', () => {
+    stopNetworkWatcher();
+    void enqueueKeyboardTask(() => releaseAltIfHeld());
+    stopCloudflareTunnel();
+    try {
+      bonjourInstance?.unpublishAll(() => {
+        bonjourInstance?.destroy();
+      });
+    } catch {
+      // ignore
+    }
     uiServer?.close();
     httpServer?.close();
   });
