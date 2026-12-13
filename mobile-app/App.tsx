@@ -32,8 +32,7 @@ import {
 } from 'expo-speech-recognition';
 
 const SAVED_PC_STORAGE_KEY = '@freedeck/saved_pc_v1';
-const ALTTAB_INTERVAL_STORAGE_KEY = '@freedeck/alttab_interval_v1';
-const ALTTAB_SPEED_OPTIONS = [200, 300, 500] as const;
+const ALT_TAB_REPEAT_MS = 300;
 
 interface Shortcut {
   id: string;
@@ -101,6 +100,11 @@ function buildCandidateEndpoints(
     endpoints.forEach(add);
   }
   return ordered;
+}
+
+function isAltTabKeys(keys: string): boolean {
+  const normalized = keys.toLowerCase().replace(/\s+/g, '');
+  return normalized === 'alt+tab' || normalized === 'leftalt+tab';
 }
 
 function joinTranscript(prefix: string, transcript: string): string {
@@ -243,11 +247,11 @@ function MainApp() {
   const [statusFeedback, setStatusFeedback] = useState<{ text: string; isError?: boolean } | null>(null);
 
   // Hold-to-cycle Alt+Tab state
-  const [altTabIntervalMs, setAltTabIntervalMs] = useState<number>(300);
-  const [isAltTabHolding, setIsAltTabHolding] = useState(false);
+  const [holdingShortcutId, setHoldingShortcutId] = useState<string | null>(null);
   const [altTabStepCount, setAltTabStepCount] = useState(0);
   const altTabTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const isAltTabHoldingRef = useRef(false);
+  const wasAltTabHoldRef = useRef(false);
 
   // Bottom voice-to-text bar state
   const [voiceDraft, setVoiceDraft] = useState('');
@@ -505,7 +509,7 @@ function MainApp() {
           altTabTimerRef.current = null;
         }
         isAltTabHoldingRef.current = false;
-        setIsAltTabHolding(false);
+        setHoldingShortcutId(null);
         setAltTabStepCount(0);
       }
       setIsSendingText(false);
@@ -652,17 +656,9 @@ function MainApp() {
     }
   };
 
-  // Load saved Alt+Tab interval and auto-reconnect on app boot
+  // Auto-reconnect on app boot
   useEffect(() => {
     let mounted = true;
-    AsyncStorage.getItem(ALTTAB_INTERVAL_STORAGE_KEY)
-      .then((val) => {
-        const parsed = Number(val);
-        if (mounted && (parsed === 200 || parsed === 300 || parsed === 500)) {
-          setAltTabIntervalMs(parsed);
-        }
-      })
-      .catch(() => {});
 
     AsyncStorage.getItem(SAVED_PC_STORAGE_KEY)
       .then((raw) => {
@@ -915,7 +911,7 @@ function MainApp() {
     setScreen('scanner');
   };
 
-  const startAltTabHold = () => {
+  const startAltTabHold = (shortcutId: string) => {
     const socket = wsRef.current;
     if (!socket || socket.readyState !== WebSocket.OPEN) {
       setStatusFeedback({ text: 'Disconnected — tap status pill to reconnect', isError: true });
@@ -925,8 +921,9 @@ function MainApp() {
       clearInterval(altTabTimerRef.current);
       altTabTimerRef.current = null;
     }
+    wasAltTabHoldRef.current = true;
     isAltTabHoldingRef.current = true;
-    setIsAltTabHolding(true);
+    setHoldingShortcutId(shortcutId);
     setAltTabStepCount(1);
     socket.send(JSON.stringify({ type: 'ALT_TAB_START' }));
 
@@ -938,7 +935,7 @@ function MainApp() {
       }
       activeSock.send(JSON.stringify({ type: 'ALT_TAB_NEXT' }));
       setAltTabStepCount((prev) => prev + 1);
-    }, altTabIntervalMs);
+    }, ALT_TAB_REPEAT_MS);
   };
 
   const stopAltTabHold = () => {
@@ -948,17 +945,12 @@ function MainApp() {
     }
     if (!isAltTabHoldingRef.current) return;
     isAltTabHoldingRef.current = false;
-    setIsAltTabHolding(false);
+    setHoldingShortcutId(null);
     setAltTabStepCount(0);
     const socket = wsRef.current;
     if (socket && socket.readyState === WebSocket.OPEN) {
       socket.send(JSON.stringify({ type: 'ALT_TAB_END' }));
     }
-  };
-
-  const handleSelectAltTabSpeed = (ms: number) => {
-    setAltTabIntervalMs(ms);
-    AsyncStorage.setItem(ALTTAB_INTERVAL_STORAGE_KEY, String(ms)).catch(() => {});
   };
 
   const startVoiceRecording = async () => {
@@ -1429,62 +1421,7 @@ function MainApp() {
               </Text>
             </TouchableOpacity>
           </View>
-        ) : (
-          <View style={styles.quickActionWrap}>
-            <Pressable
-              onPressIn={startAltTabHold}
-              onPressOut={stopAltTabHold}
-              style={[
-                styles.quickAltTabButton,
-                isAltTabHolding && styles.quickAltTabButtonActive,
-              ]}
-            >
-              <View style={{ flex: 1, marginRight: 10 }}>
-                <Text style={styles.quickAltTabTitle}>
-                  {isAltTabHolding
-                    ? `⟳ Holding Alt — Window #${altTabStepCount}`
-                    : '⚡ Quick Switch Window'}
-                </Text>
-                <Text style={styles.quickAltTabHint}>
-                  {isAltTabHolding
-                    ? 'Release finger to select highlighted window'
-                    : `Tap to flip • Hold to cycle every ${altTabIntervalMs}ms`}
-                </Text>
-              </View>
-              <Text
-                style={[
-                  styles.quickAltTabBadge,
-                  isAltTabHolding && { backgroundColor: '#4ADE80' },
-                ]}
-              >
-                {isAltTabHolding ? 'HOLDING' : 'Alt + Tab'}
-              </Text>
-            </Pressable>
-
-            <View style={styles.altTabSpeedRow}>
-              <Text style={styles.altTabSpeedLabel}>Hold speed:</Text>
-              {ALTTAB_SPEED_OPTIONS.map((ms) => {
-                const active = altTabIntervalMs === ms;
-                return (
-                  <TouchableOpacity
-                    key={ms}
-                    onPress={() => handleSelectAltTabSpeed(ms)}
-                    style={[styles.altTabSpeedChip, active && styles.altTabSpeedChipActive]}
-                  >
-                    <Text
-                      style={[
-                        styles.altTabSpeedChipText,
-                        active && styles.altTabSpeedChipTextActive,
-                      ]}
-                    >
-                      {ms}ms
-                    </Text>
-                  </TouchableOpacity>
-                );
-              })}
-            </View>
-          </View>
-        )}
+        ) : null}
 
         <ScrollView contentContainerStyle={styles.grid} keyboardShouldPersistTaps="handled">
           {!activeFolder ? (
@@ -1542,6 +1479,57 @@ function MainApp() {
               {visibleShortcuts.map((s, idx) => {
                 const theme = activeTheme || getFolderTheme(activeFolder);
                 const isFlashing = lastExecutedId === s.id;
+                const isAltTab = isAltTabKeys(s.keys);
+                const isHoldingThis = isAltTab && holdingShortcutId === (s.id || String(idx));
+
+                if (isAltTab && !editMode) {
+                  const sid = s.id || String(idx);
+                  return (
+                    <Pressable
+                      key={sid}
+                      delayLongPress={220}
+                      onPress={() => {
+                        if (wasAltTabHoldRef.current) {
+                          wasAltTabHoldRef.current = false;
+                          return;
+                        }
+                        triggerShortcut(s.keys, s.command, s.id);
+                      }}
+                      onLongPress={() => startAltTabHold(sid)}
+                      onPressOut={stopAltTabHold}
+                      style={({ pressed }) => [
+                        styles.shortcutBox,
+                        {
+                          backgroundColor: isHoldingThis ? '#0E3A5F' : theme.bg,
+                          borderColor: isHoldingThis || isFlashing ? '#4ADE80' : theme.border,
+                          borderTopColor: isHoldingThis || isFlashing ? '#4ADE80' : theme.accent,
+                          opacity: pressed && !isHoldingThis ? 0.75 : 1,
+                        },
+                      ]}
+                    >
+                      <Text style={styles.shortcutLabel} numberOfLines={2}>
+                        {isHoldingThis ? `Holding Alt (#${altTabStepCount})` : s.command}
+                      </Text>
+                      <View>
+                        <Text style={styles.shortcutSubHint}>
+                          {isHoldingThis ? 'Release to select' : 'Tap: flip • Hold: cycle'}
+                        </Text>
+                        <View style={[styles.shortcutKeyPill, { borderColor: theme.border }]}>
+                          <Text
+                            style={[
+                              styles.shortcutKeys,
+                              { color: isHoldingThis ? '#4ADE80' : theme.accent },
+                            ]}
+                            numberOfLines={1}
+                          >
+                            {isHoldingThis ? 'HOLDING ALT' : s.keys}
+                          </Text>
+                        </View>
+                      </View>
+                    </Pressable>
+                  );
+                }
+
                 return (
                   <TouchableOpacity
                     key={s.id || idx}
@@ -2100,35 +2088,6 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
   },
-  quickActionWrap: {
-    paddingHorizontal: 16,
-    marginBottom: 4,
-  },
-  quickAltTabButton: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    backgroundColor: '#0A2540',
-    borderWidth: 1,
-    borderColor: '#38BDF8',
-    borderRadius: 12,
-    paddingVertical: 14,
-    paddingHorizontal: 16,
-  },
-  quickAltTabTitle: {
-    color: '#E0F2FE',
-    fontSize: 15,
-    fontWeight: '800',
-  },
-  quickAltTabBadge: {
-    color: '#07182B',
-    backgroundColor: '#38BDF8',
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: 6,
-    fontSize: 12,
-    fontWeight: '900',
-  },
   scannerContainer: {
     flex: 1,
     marginHorizontal: 20,
@@ -2354,6 +2313,12 @@ const styles = StyleSheet.create({
     lineHeight: 22,
     paddingRight: 18,
   },
+  shortcutSubHint: {
+    fontSize: 10,
+    color: '#7FA2C7',
+    fontWeight: '600',
+    marginBottom: 6,
+  },
   shortcutKeyPill: {
     backgroundColor: 'rgba(0, 0, 0, 0.35)',
     borderWidth: 1,
@@ -2494,49 +2459,6 @@ const styles = StyleSheet.create({
     color: '#4ADE80',
     fontSize: 11,
     fontWeight: '700',
-  },
-  quickAltTabButtonActive: {
-    backgroundColor: '#0E3A5F',
-    borderColor: '#4ADE80',
-  },
-  quickAltTabHint: {
-    color: '#7FA2C7',
-    fontSize: 11,
-    fontWeight: '600',
-    marginTop: 2,
-  },
-  altTabSpeedRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'flex-end',
-    gap: 6,
-    marginTop: 6,
-  },
-  altTabSpeedLabel: {
-    color: '#7FA2C7',
-    fontSize: 11,
-    fontWeight: '700',
-    marginRight: 2,
-  },
-  altTabSpeedChip: {
-    paddingVertical: 3,
-    paddingHorizontal: 8,
-    borderRadius: 6,
-    borderWidth: 1,
-    borderColor: '#14365C',
-    backgroundColor: '#051324',
-  },
-  altTabSpeedChipActive: {
-    backgroundColor: '#163D66',
-    borderColor: '#38BDF8',
-  },
-  altTabSpeedChipText: {
-    color: '#7FA2C7',
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  altTabSpeedChipTextActive: {
-    color: '#FFFFFF',
   },
   voiceDock: {
     backgroundColor: '#09203A',
