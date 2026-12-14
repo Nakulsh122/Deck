@@ -75,6 +75,9 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
       - name: Install dependencies
         run: npm ci
 
@@ -87,7 +90,18 @@ jobs:
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon
+          for attempt in 1 2 3; do
+            if [ "$attempt" -eq 1 ]; then
+              ./gradlew assembleRelease --no-daemon && break
+            else
+              echo "Gradle attempt $attempt (refreshing dependencies after transient network error)..."
+              sleep 10
+              ./gradlew assembleRelease --no-daemon --refresh-dependencies && break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+          done
           cp app/build/outputs/apk/release/app-release.apk ../../FreeDeck-Android.apk
 
       - name: Upload Android APK
